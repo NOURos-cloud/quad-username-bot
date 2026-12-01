@@ -59,7 +59,7 @@ PORT = int(os.environ.get("PORT", "8000"))
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 
 POOL_TARGET = 20
-DISTINCTIVE_TARGET = 10
+DISTINCTIVE_TARGET = 40
 RARE_TARGET = 5
 DAILY_LIMIT = 24 * 3600
 WEEKLY_LIMIT = 7 * 24 * 3600
@@ -122,7 +122,7 @@ def is_distinctive(name: str) -> bool:
 
 def generate_distinctive() -> str:
     kind = random.choices(
-        ["quad_letters", "quad_digits", "quad_both", "plain"], weights=[3, 3, 1, 3]
+        ["quad_letters", "quad_digits", "quad_both", "plain"], weights=[3, 3, 3, 3]
     )[0]
     if kind == "quad_letters":
         l = random.choice(_LETTERS)
@@ -169,11 +169,37 @@ def _patterned() -> str:
     return walk if walk[0].isalpha() else "q" + walk[1:]
 
 
+def _stylish() -> str:
+    """ix3raY-style: 5-6 chars, letters dominant, 1-2 digits embedded,
+    pronounceable-ish (at least one vowel among the letters)."""
+    vowels = "aeiou"
+    consonants = "bcdfghjklmnpqrstvwxz"
+    templates = [
+        "LLDLLL", "LLDLLL", "LDLLLL", "LLLDLL", "LLDLL", "LDLLL", "LLLDL",
+        "LLDLLD", "LLDLDL", "LDLLDL",
+    ]
+    template = random.choice(templates)
+    chars = []
+    for c in template:
+        if c == "L":
+            chars.append(random.choice(consonants + vowels))
+        else:
+            chars.append(random.choice(_DIGITS))
+    name = "".join(chars)
+    if not any(v in name for v in vowels):
+        pos = random.choice([i for i, c in enumerate(template) if c == "L"])
+        name = name[:pos] + random.choice(vowels) + name[pos + 1 :]
+    return name
+
+
 def generate_rare() -> str:
-    """No-separator 5-char candidates: patterned, meaningful, famous, random."""
+    """No-separator 5-6 char candidates: stylish, patterned, meaningful,
+    famous, random."""
     kind = random.choices(
-        ["patterned", "word", "name", "random"], weights=[3, 3, 2, 2]
+        ["stylish", "patterned", "word", "name", "random"], weights=[4, 3, 3, 2, 2]
     )[0]
+    if kind == "stylish":
+        return _stylish()
     if kind == "patterned":
         return _patterned()
     if kind == "word":
