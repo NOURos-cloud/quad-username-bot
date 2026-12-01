@@ -37,6 +37,7 @@ app = Flask(__name__)
 
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 POOL_TARGET = 20
+PRIVATE_POOL_TARGET = 10  # distinctive usernames reserved for the owner
 DAILY_LIMIT = 24 * 3600  # one username per person per day
 STARTED_AT = time.time()
 
@@ -170,6 +171,31 @@ def generate_quad() -> str:
     return random.choice([f"{l1}{l2}_{d1}{d2}", f"{l1}{l2}{d1}_{d2}"])
 
 
+def is_distinctive(name: str) -> bool:
+    """Distinctive quad: the two letters are identical, or the two
+    digits are identical (aa_12, ab_11, aa1_1, ...)."""
+    letters = [c for c in name if c.isalpha()]
+    digits = [c for c in name if c.isdigit()]
+    if len(letters) != 2 or len(digits) != 2:
+        return False
+    return letters[0] == letters[1] or digits[0] == digits[1]
+
+
+def generate_distinctive() -> str:
+    kind = random.choices(["letters", "digits", "both"], weights=[4, 4, 2])[0]
+    if kind == "letters":
+        l = random.choice(_LETTERS)
+        d1, d2 = random.choice(_DIGITS), random.choice(_DIGITS)
+        return random.choice([f"{l}{l}_{d1}{d2}", f"{l}{l}{d1}_{d2}"])
+    if kind == "digits":
+        l1, l2 = random.choice(_LETTERS), random.choice(_LETTERS)
+        d = random.choice(_DIGITS)
+        return random.choice([f"{l1}{l2}_{d}{d}", f"{l1}{l2}{d}_{d}"])
+    l = random.choice(_LETTERS)
+    d = random.choice(_DIGITS)
+    return random.choice([f"{l}{l}_{d}{d}", f"{l}{l}{d}_{d}"])
+
+
 def valid_username(name: str) -> bool:
     if not (5 <= len(name) <= 32):
         return False
@@ -185,6 +211,7 @@ _state_lock = threading.Lock()
 # a handed-out username is never given or announced again.
 state = {
     "pool": [],
+    "private_pool": [],  # distinctive usernames, owner only
     "seen": [],
     "handed": [],
     "stats": {"found": 0, "handed": 0},
@@ -238,37 +265,65 @@ def verify_free(name: str) -> bool:
 def hunter_loop():
     while True:
         try:
-            if not hunter_running or len(state["pool"]) >= POOL_TARGET:
+            if not hunter_running:
                 time.sleep(5)
                 continue
-            name = generate_quad()
+            want_private = len(state["private_pool"]) < PRIVATE_POOL_TARGET
+            want_public = len(state["pool"]) < POOL_TARGET
+            if not want_private and not want_public:
+                time.sleep(5)
+                continue
+            # Fill the owner's distinctive pool first, then the public pool.
+            name = generate_distinctive() if want_private else generate_quad()
             with _state_lock:
                 if (
                     name in state["seen"]
                     or name in state["handed"]
                     or any(p["name"] == name for p in state["pool"])
+                    or any(p["name"] == name for p in state["private_pool"])
                 ):
                     continue
                 seen_add(name)
             if verify_free(name):
                 with _state_lock:
-                    state["pool"].append({"name": name, "found_at": int(time.time())})
+                    if is_distinctive(name):
+                        state["private_pool"].append(
+                            {"name": name, "found_at": int(time.time())}
+                        )
+                        print(
+                            f"[hunter] private pool + @{name} "
+                            f"({len(state['private_pool'])}/{PRIVATE_POOL_TARGET})",
+                            flush=True,
+                        )
+                    else:
+                        state["pool"].append(
+                            {"name": name, "found_at": int(time.time())}
+                        )
+                        print(
+                            f"[hunter] pool + @{name} ({len(state['pool'])}/{POOL_TARGET})",
+                            flush=True,
+                        )
                     state["stats"]["found"] += 1
                     save_state()
-                print(f"[hunter] pool + @{name} ({len(state['pool'])}/{POOL_TARGET})", flush=True)
         except Exception as exc:
             print(f"[hunter] error: {exc}", flush=True)
             time.sleep(20)
 
 
 def take_from_pool():
-    """Pop a pool username, re-verified free at handout time."""
+    """Pop a public-pool username, re-verified free at handout time.
+    Distinctive usernames never go to the public."""
     while True:
         with _state_lock:
             if not state["pool"]:
                 return None
             entry = state["pool"].pop(0)
             save_state()
+        if is_distinctive(entry["name"]):
+            with _state_lock:
+                state["private_pool"].append(entry)
+                save_state()
+            continue
         try:
             if verify_free(entry["name"]):
                 with _state_lock:
@@ -284,11 +339,65 @@ def take_from_pool():
             return entry["name"]  # Fragment hiccup: trust the pool entry
 
 
+def take_from_private():
+    """Pop a distinctive username for the owner, re-verified free."""
+    while True:
+        with _state_lock:
+            if not state["private_pool"]:
+                return None
+            entry = state["private_pool"].pop(0)
+            save_state()
+        try:
+            if verify_free(entry["name"]):
+                with _state_lock:
+                    state["handed"].append(entry["name"])
+                    state["stats"]["handed"] += 1
+                    save_state()
+                return entry["name"]
+        except Exception:
+            with _state_lock:
+                state["handed"].append(entry["name"])
+                state["stats"]["handed"] += 1
+                save_state()
+            return entry["name"]
+
+
 def hunt_now(deadline_seconds=45):
-    """On-demand hunt when the pool is empty."""
+    """On-demand public hunt when the pool is empty. Distinctive
+    usernames found along the way go to the owner's private pool."""
     deadline = time.time() + deadline_seconds
     while time.time() < deadline:
         name = generate_quad()
+        with _state_lock:
+            if name in state["seen"] or name in state["handed"]:
+                continue
+            seen_add(name)
+        try:
+            if verify_free(name):
+                if is_distinctive(name):
+                    with _state_lock:
+                        state["private_pool"].append(
+                            {"name": name, "found_at": int(time.time())}
+                        )
+                        state["stats"]["found"] += 1
+                        save_state()
+                    continue
+                with _state_lock:
+                    state["handed"].append(name)
+                    state["stats"]["found"] += 1
+                    state["stats"]["handed"] += 1
+                    save_state()
+                return name
+        except Exception:
+            time.sleep(3)
+    return None
+
+
+def hunt_special_now(deadline_seconds=60):
+    """On-demand distinctive hunt for the owner."""
+    deadline = time.time() + deadline_seconds
+    while time.time() < deadline:
+        name = generate_distinctive()
         with _state_lock:
             if name in state["seen"] or name in state["handed"]:
                 continue
@@ -346,7 +455,10 @@ def result_keyboard():
 
 @bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
-    bot.send_message(message.chat.id, WELCOME, reply_markup=main_keyboard())
+    kb = main_keyboard()
+    if message.from_user and message.from_user.id == ADMIN_CHAT_ID:
+        kb.add(InlineKeyboardButton("💎 هات يوزر مميز", callback_data="special"))
+    bot.send_message(message.chat.id, WELCOME, reply_markup=kb)
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "how")
@@ -365,6 +477,41 @@ def cb_check(call):
 def cb_find(call):
     bot.answer_callback_query(call.id)
     do_find(call.message.chat.id, call.from_user.id)
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "special")
+def cb_special(call):
+    bot.answer_callback_query(call.id)
+    if call.from_user.id != ADMIN_CHAT_ID:
+        return
+    do_special(call.message.chat.id)
+
+
+def do_special(chat_id):
+    """Owner-only: hand out one distinctive username."""
+    progress = bot.send_message(chat_id, "بجيبلك يوزر مميز... 💎")
+    name = take_from_private()
+    if not name:
+        name = hunt_special_now()
+    if name:
+        text = (
+            f"💎 يوزرك المميز:\n\n@{name}\n\n"
+            f"t.me/{name}\n\n"
+            f"المخزون المميز المتبقي: {len(state['private_pool'])}"
+        )
+        try:
+            bot.edit_message_text(text, chat_id, progress.message_id)
+        except Exception:
+            bot.send_message(chat_id, text)
+    else:
+        try:
+            bot.edit_message_text(
+                "الصياد لسه ملقاش يوزر مميز فاضي. جرب كمان شوية 💎",
+                chat_id,
+                progress.message_id,
+            )
+        except Exception:
+            bot.send_message(chat_id, "جرب كمان شوية 💎")
 
 
 def do_find(chat_id, user_id):
@@ -439,10 +586,24 @@ def do_check(chat_id, raw):
     except Exception:
         status, price = None, None
     if status == "FREE" and telegram_free(name):
-        with _state_lock:
-            state["handed"].append(name)  # announced as free: never repeat it
-            save_state()
-        text = f"✅ @{name} فاضي!\n\nتقدر تركّبه على حسابك دلوقتي من الإعدادات."
+        if is_distinctive(name):
+            # Distinctive free usernames are reserved for the owner:
+            # file it in the private pool, never announce it publicly.
+            with _state_lock:
+                if not any(p["name"] == name for p in state["private_pool"]):
+                    state["private_pool"].append(
+                        {"name": name, "found_at": int(time.time())}
+                    )
+                save_state()
+            text = (
+                f"@{name} من فئة اليوزرات المميزة (حرفين أو رقمين متكررين)، "
+                "ودي محجوزة ومش بتطلع من البوت."
+            )
+        else:
+            with _state_lock:
+                state["handed"].append(name)  # announced as free: never repeat it
+                save_state()
+            text = f"✅ @{name} فاضي!\n\nتقدر تركّبه على حسابك دلوقتي من الإعدادات."
     elif status == "FREE":
         text = f"⚠️ @{name} مش في مزاد، بس شكله متاخد على تليجرام. جرّب غيره."
     elif status == "TAKEN":
@@ -485,7 +646,8 @@ def send_stats(message):
     bot.reply_to(
         message,
         f"📊 الإحصائيات\n"
-        f"المخزون الجاهز: {len(state['pool'])}/{POOL_TARGET}\n"
+        f"المخزون العام: {len(state['pool'])}/{POOL_TARGET}\n"
+        f"المخزون المميز (ليك): {len(state['private_pool'])}/{PRIVATE_POOL_TARGET}\n"
         f"فحوصات Fragment: {fragment.checks}\n"
         f"يوزرات اتلاقت: {state['stats']['found']}\n"
         f"يوزرات اتسلمت: {state['stats']['handed']}\n"
@@ -498,8 +660,22 @@ def send_stats(message):
 def send_pool(message):
     if not _is_admin(message):
         return
-    names = [p["name"] for p in state["pool"]]
-    bot.reply_to(message, "المخزون:\n" + ("\n".join("@" + n for n in names) if names else "فاضي"))
+    public = [p["name"] for p in state["pool"]]
+    private = [p["name"] for p in state["private_pool"]]
+    bot.reply_to(
+        message,
+        "المخزون العام:\n"
+        + ("\n".join("@" + n for n in public) if public else "فاضي")
+        + "\n\nالمخزون المميز (ليك):\n"
+        + ("\n".join("@" + n for n in private) if private else "فاضي"),
+    )
+
+
+@bot.message_handler(commands=["special"])
+def send_special(message):
+    if not _is_admin(message):
+        return
+    do_special(message.chat.id)
 
 
 @bot.message_handler(commands=["hunt_off"])
@@ -543,6 +719,7 @@ def selftest():
             "ok": status is not None,
             "fragment_status_qw8_9": status,
             "pool": len(state["pool"]),
+            "private_pool": len(state["private_pool"]),
             "checks": fragment.checks,
         }, 200
     except Exception as exc:
