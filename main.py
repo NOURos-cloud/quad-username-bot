@@ -1,24 +1,40 @@
-"""Quad username bot.
+"""Quad-username hunter bot.
 
-Public Telegram bot that continuously hunts free 4-character Telegram
-usernames (two letters + two digits, e.g. ab_12 / ab1_2) and hands them
-to users on demand. Availability is checked on Fragment and confirmed
-on Telegram's side before a username is ever announced.
+Hunts free Telegram usernames and hands them out under strict rules:
 
-Features:
-- A background hunter keeps a pool of verified-free usernames ready,
-  so users get one instantly.
-- Users can check any username: free / taken / on auction / for sale.
-- Admin stats for the owner.
+Tiers (per person):
+  - Daily:    underscore quads (ab_12 / ab1_2), 1 per day.
+  - Weekly:   distinctive usernames (repeated letter or digit: aa, 11),
+              1 per week.
+  - Monthly:  rare no-separator 5-char usernames (patterned, meaningful
+              words, famous names), 1 per month.
+The owner (admin) is exempt from all limits.
 
-Env: BOT_TOKEN (required), ADMIN_CHAT_ID, PORT.
+Rules:
+  - A username is sent ONLY after strict verification at handout time:
+    Fragment says it is free (not taken/auction/for sale) AND t.me shows
+    no existing chat. Unverifiable usernames are never sent, and a failed
+    verification never consumes the user's daily/weekly/monthly slot.
+  - A username the bot has ever handed out or announced as free is never
+    repeated again (permanent "handed" set).
+  - True 4-character usernames cannot be claimed for free (Telegram
+    minimum is 5; 4-char names exist only as paid Fragment collectibles),
+    so the bot never hands them out; the checker reports their Fragment
+    auction status instead.
+
+Fragment check flow (verified live):
+  GET fragment.com -> stel_ssid cookie + api hash -> POST /api?hash=...
+  type=usernames, method=searchAuctions, query=<name>. The exact-row
+  status text decides: Unavailable=FREE, Taken=TAKEN, Sold=SOLD,
+  On auction=AUCTION, For sale=FOR_SALE. Fragment's edge blocks plain
+  datacenter clients, so requests go through a Chrome-impersonating
+  client (curl_cffi) when available.
 """
 
 import json
 import os
 import random
 import re
-import string
 import threading
 import time
 
@@ -27,142 +43,60 @@ import telebot
 from flask import Flask
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
+try:
+    from curl_cffi import requests as cffi_requests
+
+    HAVE_CFFI = True
+except Exception:
+    cffi_requests = None
+    HAVE_CFFI = False
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required")
 ADMIN_CHAT_ID = int(os.environ.get("ADMIN_CHAT_ID", "8563853602"))
-
-bot = telebot.TeleBot(BOT_TOKEN)
-app = Flask(__name__)
-
+PORT = int(os.environ.get("PORT", "8000"))
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
+
 POOL_TARGET = 20
-PRIVATE_POOL_TARGET = 10  # distinctive usernames reserved for the owner
-DAILY_LIMIT = 24 * 3600  # one username per person per day
+DISTINCTIVE_TARGET = 10
+RARE_TARGET = 5
+DAILY_LIMIT = 24 * 3600
+WEEKLY_LIMIT = 7 * 24 * 3600
+MONTHLY_LIMIT = 30 * 24 * 3600
 STARTED_AT = time.time()
 
-# ---------------------------------------------------------------------------
-# Fragment availability client
-# ---------------------------------------------------------------------------
-
-_UA = {
-    "User-Agent": (
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
-    )
-}
-
-# Fragment status text -> our status
-_STATUS_MAP = {
-    "Unavailable": "FREE",
-    "Taken": "TAKEN",
-    "Sold": "SOLD",
-    "On auction": "AUCTION",
-    "Available": "AUCTION",
-    "For sale": "FOR_SALE",
-}
-
-
-def parse_fragment_row(html: str, name: str):
-    """Extract (status, price) for the exact @name row of a Fragment
-    searchAuctions response. Returns (None, None) if the row is absent."""
-    cell = f'<div class="table-cell-value tm-value">@{name}</div>'
-    idx = html.find(cell)
-    if idx == -1:
-        return None, None
-    row_start = html.rfind("<tr", 0, idx)
-    row_end = html.find("</tr>", idx)
-    if row_start == -1 or row_end == -1:
-        return None, None
-    row = html[row_start:row_end]
-    m = re.search(r'tm-status-[a-z]+">([^<]+)<', row)
-    status_text = m.group(1).strip() if m else None
-    status = _STATUS_MAP.get(status_text, "UNKNOWN")
-    pm = re.search(r'icon-ton">([\d,]+)<', row)
-    price = pm.group(1) if pm else None
-    return status, price
-
-
-class FragmentClient:
-    """Paced, self-refreshing Fragment searchAuctions client."""
-
-    def __init__(self, min_interval=1.5):
-        self.session = requests.Session()
-        self.session.headers.update(_UA)
-        self.api_hash = None
-        self.lock = threading.Lock()
-        self.last_call = 0.0
-        self.min_interval = min_interval
-        self.checks = 0
-
-    def _refresh(self):
-        resp = self.session.get("https://fragment.com/", timeout=25)
-        resp.raise_for_status()
-        m = re.search(r"api\?hash=([0-9a-f]+)", resp.text)
-        if not m:
-            raise RuntimeError("fragment hash not found")
-        self.api_hash = m.group(1)
-
-    def _pace(self):
-        wait = self.last_call + self.min_interval - time.time()
-        if wait > 0:
-            time.sleep(wait)
-        self.last_call = time.time()
-
-    def check(self, name: str):
-        """Return (status, price). status: FREE/TAKEN/AUCTION/FOR_SALE/
-        SOLD/UNKNOWN. Raises only after all retries fail."""
-        with self.lock:
-            last_exc = None
-            for attempt in range(3):
-                try:
-                    if not self.api_hash:
-                        self._refresh()
-                    self._pace()
-                    resp = self.session.post(
-                        f"https://fragment.com/api?hash={self.api_hash}",
-                        data={
-                            "type": "usernames",
-                            "sort": "",
-                            "filter": "",
-                            "query": name,
-                            "method": "searchAuctions",
-                        },
-                        timeout=25,
-                    )
-                    resp.raise_for_status()
-                    payload = resp.json()
-                    if not payload.get("ok"):
-                        raise RuntimeError(f"fragment not ok: {payload}")
-                    self.checks += 1
-                    return parse_fragment_row(payload.get("html", ""), name)
-                except Exception as exc:
-                    last_exc = exc
-                    self.api_hash = None  # force refresh next attempt
-                    time.sleep(2 * (attempt + 1))
-            raise last_exc
-
-
-fragment = FragmentClient()
-
-
-def telegram_free(name: str) -> bool:
-    """Confirm on Telegram's side: t.me/<name> shows no profile page."""
-    for _ in range(2):
-        try:
-            resp = requests.get(f"https://t.me/{name}", headers=_UA, timeout=15)
-            return "tgme_page_title" not in resp.text
-        except Exception:
-            time.sleep(1)
-    return False
-
+_LETTERS = "abcdefghijklmnopqrstuvwxyz"
+_DIGITS = "0123456789"
+_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 # ---------------------------------------------------------------------------
-# Username generation + state
+# Username generation
 # ---------------------------------------------------------------------------
 
-_LETTERS = string.ascii_lowercase
-_DIGITS = string.digits
+MEANINGFUL_WORDS = [
+    "tiger", "eagle", "ocean", "river", "storm", "cloud", "flame", "stone",
+    "light", "night", "dream", "happy", "smile", "queen", "pearl", "amber",
+    "coral", "ivory", "maple", "cedar", "birch", "lotus", "tulip", "daisy",
+    "lucky", "magic", "royal", "crown", "blade", "arrow", "comet", "orbit",
+    "astro", "lunar", "solar", "venus", "pluto", "atlas", "titan", "raven",
+    "cobra", "viper", "shark", "whale", "panda", "koala", "zebra", "horse",
+    "camel", "oasis", "cairo", "egypt", "sunny", "moon7", "star9", "king7",
+    "wolf7", "lion9", "bear5", "gold7", "ruby9", "onyx7", "jade5", "rose7",
+    "nova7", "mars9", "zeus7", "hera9", "odin7", "thor9", "hawk7", "nile7",
+    "qwert", "asdfg", "zxcvb",
+]
+
+FAMOUS_NAMES = [
+    "ahmed", "karim", "sarah", "layla", "noura", "fatma", "tarek", "samer",
+    "messi", "salah", "omar7", "nour5", "sara9", "rana7", "dina5", "lina9",
+    "adam1", "john7", "mike5", "alex9", "emma7", "lily5", "noah7", "liam9",
+    "mia99", "yara7", "huda5", "mona9", "reem7", "salma", "hany7", "amr99",
+    "zyad7", "seif9", "nadia", "rania", "dalia", "sama7", "jana9", "lama5",
+]
 
 
 def generate_quad() -> str:
@@ -171,81 +105,305 @@ def generate_quad() -> str:
     return random.choice([f"{l1}{l2}_{d1}{d2}", f"{l1}{l2}{d1}_{d2}"])
 
 
+def _letters_of(name):
+    return [c for c in name if c.isalpha()]
+
+
+def _digits_of(name):
+    return [c for c in name if c.isdigit()]
+
+
 def is_distinctive(name: str) -> bool:
-    """Distinctive quad: the two letters are identical, or the two
-    digits are identical (aa_12, ab_11, aa1_1, ...)."""
-    letters = [c for c in name if c.isalpha()]
-    digits = [c for c in name if c.isdigit()]
-    if len(letters) != 2 or len(digits) != 2:
-        return False
-    return letters[0] == letters[1] or digits[0] == digits[1]
+    """Distinctive: a repeated letter or a repeated digit (aa, 11, ...)."""
+    letters = _letters_of(name)
+    digits = _digits_of(name)
+    return len(letters) != len(set(letters)) or len(digits) != len(set(digits))
 
 
 def generate_distinctive() -> str:
-    kind = random.choices(["letters", "digits", "both"], weights=[4, 4, 2])[0]
-    if kind == "letters":
+    kind = random.choices(
+        ["quad_letters", "quad_digits", "quad_both", "plain"], weights=[3, 3, 1, 3]
+    )[0]
+    if kind == "quad_letters":
         l = random.choice(_LETTERS)
         d1, d2 = random.choice(_DIGITS), random.choice(_DIGITS)
         return random.choice([f"{l}{l}_{d1}{d2}", f"{l}{l}{d1}_{d2}"])
-    if kind == "digits":
+    if kind == "quad_digits":
         l1, l2 = random.choice(_LETTERS), random.choice(_LETTERS)
         d = random.choice(_DIGITS)
         return random.choice([f"{l1}{l2}_{d}{d}", f"{l1}{l2}{d}_{d}"])
-    l = random.choice(_LETTERS)
-    d = random.choice(_DIGITS)
-    return random.choice([f"{l}{l}_{d}{d}", f"{l}{l}{d}_{d}"])
+    if kind == "quad_both":
+        l = random.choice(_LETTERS)
+        d = random.choice(_DIGITS)
+        return random.choice([f"{l}{l}_{d}{d}", f"{l}{l}{d}_{d}"])
+    # plain 5-char distinctive: double letter or double digit, no separator
+    if random.random() < 0.5:
+        l = random.choice(_LETTERS)
+        rest = "".join(random.choice(_LETTERS + _DIGITS) for _ in range(3))
+        name = l + l + rest
+    else:
+        d = random.choice(_DIGITS)
+        head = "".join(random.choice(_LETTERS) for _ in range(2))
+        name = head + d + d + random.choice(_LETTERS + _DIGITS)
+    return name[:5]
 
 
-def valid_username(name: str) -> bool:
-    if not (5 <= len(name) <= 32):
-        return False
-    if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
+def _patterned() -> str:
+    kind = random.choice(["seq_letters", "seq_digits", "doubles", "palindrome", "walk"])
+    if kind == "seq_letters":
+        start = random.randint(0, 23)
+        letters = _LETTERS[start : start + 3]
+        return letters + random.choice(_DIGITS) + random.choice(_DIGITS)
+    if kind == "seq_digits":
+        start = random.randint(0, 7)
+        digits = _DIGITS[start : start + 3]
+        return random.choice(_LETTERS) + random.choice(_LETTERS) + digits
+    if kind == "doubles":
+        a, b = random.choice(_LETTERS), random.choice(_LETTERS)
+        return a + a + b + random.choice(_DIGITS) + random.choice(_DIGITS)
+    if kind == "palindrome":
+        a, b = random.choice(_LETTERS), random.choice(_LETTERS)
+        return a + b + random.choice(_LETTERS) + b + a
+    walks = ["qwert", "asdfg", "zxcvb", "qwerty"[:5], "1qaz2"[:5]]
+    walk = random.choice(walks)
+    return walk if walk[0].isalpha() else "q" + walk[1:]
+
+
+def generate_rare() -> str:
+    """No-separator 5-char candidates: patterned, meaningful, famous, random."""
+    kind = random.choices(
+        ["patterned", "word", "name", "random"], weights=[3, 3, 2, 2]
+    )[0]
+    if kind == "patterned":
+        return _patterned()
+    if kind == "word":
+        return random.choice(MEANINGFUL_WORDS)
+    if kind == "name":
+        return random.choice(FAMOUS_NAMES)
+    template = random.choice(["LLLDD", "LLDDD", "LLLLD", "LLDLD", "LDLDD"])
+    return "".join(
+        random.choice(_LETTERS) if c == "L" else random.choice(_DIGITS)
+        for c in template
+    )
+
+
+def classify(name: str) -> str:
+    """Which pool a verified-free username belongs to."""
+    if is_distinctive(name):
+        return "distinctive_pool"
+    if "_" in name:
+        return "pool"
+    return "rare_pool"
+
+
+_FORMAT_RE = re.compile(r"^[a-z][a-z0-9_]{3,31}$")
+
+
+def valid_telegram_format(name: str) -> bool:
+    """Format Telegram accepts for checking (4-32 chars for market info)."""
+    if not _FORMAT_RE.match(name):
         return False
     if name.endswith("_") or "__" in name:
         return False
     return True
 
 
+def claimable_format(name: str) -> bool:
+    """Format that can actually be claimed free in Telegram settings."""
+    return valid_telegram_format(name) and len(name) >= 5
+
+
+# ---------------------------------------------------------------------------
+# Fragment client (Chrome-impersonating when curl_cffi is available)
+# ---------------------------------------------------------------------------
+
+
+class FragmentClient:
+    def __init__(self):
+        self.session = None
+        self.api_hash = None
+        self.checks = 0
+        self.last_ok = False
+        self._lock = threading.Lock()
+
+    def _new_session(self):
+        if HAVE_CFFI:
+            s = cffi_requests.Session(impersonate="chrome")
+        else:
+            s = requests.Session()
+        s.headers.update(
+            {
+                "User-Agent": _UA,
+                "Accept": "text/html,application/xhtml+xml,application/json,*/*",
+                "Accept-Language": "en-US,en;q=0.9",
+            }
+        )
+        return s
+
+    def _ensure(self):
+        if self.session is not None and self.api_hash:
+            return
+        self.session = self._new_session()
+        resp = self.session.get("https://fragment.com/", timeout=25)
+        resp.raise_for_status()
+        m = re.search(r"api\?hash=([0-9a-f]{16,})", resp.text)
+        if not m:
+            raise RuntimeError("fragment api hash not found")
+        self.api_hash = m.group(1)
+
+    def _reset(self):
+        self.session = None
+        self.api_hash = None
+
+    def check(self, name: str):
+        """Return (status, price). status in FREE/TAKEN/SOLD/AUCTION/
+        FOR_SALE/UNKNOWN. Raises on transport failure after one rebuild."""
+        with self._lock:
+            last_exc = None
+            for attempt in range(2):
+                try:
+                    self._ensure()
+                    resp = self.session.post(
+                        f"https://fragment.com/api?hash={self.api_hash}",
+                        data={
+                            "type": "usernames",
+                            "method": "searchAuctions",
+                            "query": name,
+                        },
+                        headers={"X-Requested-With": "XMLHttpRequest"},
+                        timeout=25,
+                    )
+                    resp.raise_for_status()
+                    self.checks += 1
+                    self.last_ok = True
+                    body = resp.text
+                    if body.lstrip().startswith("{"):
+                        try:
+                            body = resp.json().get("html", body)
+                        except Exception:
+                            pass
+                    return self._parse(body, name)
+                except Exception as exc:
+                    last_exc = exc
+                    self._reset()
+                    time.sleep(2)
+            self.last_ok = False
+            raise last_exc
+
+    @staticmethod
+    def _parse(html: str, name: str):
+        marker = f'<div class="table-cell-value tm-value">@{name}</div>'
+        idx = html.find(marker)
+        if idx < 0:
+            return "UNKNOWN", None
+        window = html[idx : idx + 1200]
+        m = re.search(r'tm-status-[a-z-]+">([^<]+)<', window)
+        status_text = m.group(1).strip() if m else ""
+        price_m = re.search(r'icon-ton">([\d,]+)<', window)
+        price = price_m.group(1) if price_m else None
+        mapping = {
+            "Unavailable": "FREE",
+            "Taken": "TAKEN",
+            "Sold": "SOLD",
+            "On auction": "AUCTION",
+            "Available": "AUCTION",  # unminted collectible: biddable, not free
+            "For sale": "FOR_SALE",
+        }
+        return mapping.get(status_text, "UNKNOWN"), price
+
+
+fragment = FragmentClient()
+
+
+def telegram_free(name: str) -> bool:
+    """True when t.me shows no existing chat for the username."""
+    try:
+        if HAVE_CFFI:
+            resp = cffi_requests.get(
+                f"https://t.me/{name}",
+                headers={"User-Agent": _UA},
+                impersonate="chrome",
+                timeout=20,
+            )
+        else:
+            resp = requests.get(
+                f"https://t.me/{name}", headers={"User-Agent": _UA}, timeout=20
+            )
+        return "tgme_page_title" not in resp.text
+    except Exception:
+        return False
+
+
+def verify_claimable(name: str):
+    """Strict verification. True = claimable free right now.
+    False = definitively not claimable. None = could not verify
+    (transport failure) — such usernames must never be sent."""
+    if not claimable_format(name):
+        return False
+    for _ in range(3):
+        try:
+            status, _price = fragment.check(name)
+        except Exception:
+            time.sleep(2)
+            continue
+        if status != "FREE":
+            return False
+        return telegram_free(name)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# State
+# ---------------------------------------------------------------------------
+
 _state_lock = threading.Lock()
-# handed: every username the bot has ever announced as free. Permanent:
-# a handed-out username is never given or announced again.
+# handed: every username ever handed out or announced free. Permanent.
 state = {
     "pool": [],
-    "private_pool": [],  # distinctive usernames, owner only
+    "distinctive_pool": [],
+    "rare_pool": [],
     "seen": [],
     "handed": [],
     "stats": {"found": 0, "handed": 0},
-    "users": {},  # uid -> {"at": ts, "name": username}
+    "users": {},  # uid -> {"daily": {at,name}, "weekly": {...}, "monthly": {...}}
 }
 
 
 def load_state():
-    global state
     try:
-        with open(STATE_FILE) as fh:
-            loaded = json.load(fh)
+        with open(STATE_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
         for key in state:
-            if key in loaded:
-                state[key] = loaded[key]
+            if key in data:
+                state[key] = data[key]
+        # migrate older schemas
+        if "private_pool" in data and not state["distinctive_pool"]:
+            state["distinctive_pool"] = data["private_pool"]
+        for uid, rec in list(state["users"].items()):
+            if isinstance(rec, dict) and "at" in rec:  # old flat daily record
+                state["users"][uid] = {"daily": rec}
     except Exception:
         pass
 
 
 def save_state():
-    try:
-        tmp = STATE_FILE + ".tmp"
-        with open(tmp, "w") as fh:
-            json.dump(state, fh)
-        os.replace(tmp, STATE_FILE)
-    except Exception as exc:
-        print(f"[state] save failed: {exc}", flush=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    os.replace(tmp, STATE_FILE)
 
 
 def seen_add(name: str):
-    seen = state["seen"]
-    seen.append(name)
-    if len(seen) > 5000:
-        del seen[:1000]
+    state["seen"].append(name)
+    if len(state["seen"]) > 5000:
+        del state["seen"][:1000]
+
+
+def _in_any_pool(name: str) -> bool:
+    return any(
+        any(p["name"] == name for p in state[key])
+        for key in ("pool", "distinctive_pool", "rare_pool")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -255,11 +413,14 @@ def seen_add(name: str):
 hunter_running = True
 
 
-def verify_free(name: str) -> bool:
-    status, _ = fragment.check(name)
-    if status != "FREE":
-        return False
-    return telegram_free(name)
+def _file_found(name: str):
+    key = classify(name)
+    with _state_lock:
+        state[key].append({"name": name, "found_at": int(time.time())})
+        state["stats"]["found"] += 1
+        save_state()
+        size = len(state[key])
+    print(f"[hunter] {key} + @{name} ({size})", flush=True)
 
 
 def hunter_loop():
@@ -268,181 +429,113 @@ def hunter_loop():
             if not hunter_running:
                 time.sleep(5)
                 continue
-            want_private = len(state["private_pool"]) < PRIVATE_POOL_TARGET
-            want_public = len(state["pool"]) < POOL_TARGET
-            if not want_private and not want_public:
+            if len(state["distinctive_pool"]) < DISTINCTIVE_TARGET:
+                name = generate_distinctive()
+            elif len(state["rare_pool"]) < RARE_TARGET:
+                name = generate_rare()
+            elif len(state["pool"]) < POOL_TARGET:
+                name = generate_quad()
+            else:
                 time.sleep(5)
                 continue
-            # Fill the owner's distinctive pool first, then the public pool.
-            name = generate_distinctive() if want_private else generate_quad()
             with _state_lock:
-                if (
-                    name in state["seen"]
-                    or name in state["handed"]
-                    or any(p["name"] == name for p in state["pool"])
-                    or any(p["name"] == name for p in state["private_pool"])
-                ):
+                if name in state["seen"] or name in state["handed"] or _in_any_pool(name):
                     continue
                 seen_add(name)
-            if verify_free(name):
-                with _state_lock:
-                    if is_distinctive(name):
-                        state["private_pool"].append(
-                            {"name": name, "found_at": int(time.time())}
-                        )
-                        print(
-                            f"[hunter] private pool + @{name} "
-                            f"({len(state['private_pool'])}/{PRIVATE_POOL_TARGET})",
-                            flush=True,
-                        )
-                    else:
-                        state["pool"].append(
-                            {"name": name, "found_at": int(time.time())}
-                        )
-                        print(
-                            f"[hunter] pool + @{name} ({len(state['pool'])}/{POOL_TARGET})",
-                            flush=True,
-                        )
-                    state["stats"]["found"] += 1
-                    save_state()
+            verdict = verify_claimable(name)
+            if verdict is True:
+                _file_found(name)
+            elif verdict is None:
+                time.sleep(10)  # Fragment unreachable: back off
         except Exception as exc:
             print(f"[hunter] error: {exc}", flush=True)
             time.sleep(20)
 
 
-def take_from_pool():
-    """Pop a public-pool username, re-verified free at handout time.
-    Distinctive usernames never go to the public."""
+def take_from(pool_key: str):
+    """Pop a username from a pool, strictly re-verified at handout.
+    Unverifiable entries stay in the pool; dead entries are dropped."""
+    tried = 0
     while True:
         with _state_lock:
-            if not state["pool"]:
+            pool = state[pool_key]
+            if not pool or tried >= len(pool):
                 return None
-            entry = state["pool"].pop(0)
+            entry = pool.pop(0)
             save_state()
-        if is_distinctive(entry["name"]):
-            with _state_lock:
-                state["private_pool"].append(entry)
-                save_state()
-            continue
-        try:
-            if verify_free(entry["name"]):
-                with _state_lock:
-                    state["handed"].append(entry["name"])
-                    state["stats"]["handed"] += 1
-                    save_state()
-                return entry["name"]
-        except Exception:
-            with _state_lock:
-                state["handed"].append(entry["name"])
-                state["stats"]["handed"] += 1
-                save_state()
-            return entry["name"]  # Fragment hiccup: trust the pool entry
-
-
-def take_from_private():
-    """Pop a distinctive username for the owner, re-verified free."""
-    while True:
-        with _state_lock:
-            if not state["private_pool"]:
-                return None
-            entry = state["private_pool"].pop(0)
-            save_state()
-        try:
-            if verify_free(entry["name"]):
-                with _state_lock:
-                    state["handed"].append(entry["name"])
-                    state["stats"]["handed"] += 1
-                    save_state()
-                return entry["name"]
-        except Exception:
+        verdict = verify_claimable(entry["name"])
+        if verdict is True:
             with _state_lock:
                 state["handed"].append(entry["name"])
                 state["stats"]["handed"] += 1
                 save_state()
             return entry["name"]
+        if verdict is None:
+            with _state_lock:
+                state[pool_key].append(entry)  # keep for later
+                save_state()
+            tried += 1
+            continue
+        # definitively dead: drop it
 
 
-def hunt_now(deadline_seconds=45):
-    """On-demand public hunt when the pool is empty. Distinctive
-    usernames found along the way go to the owner's private pool."""
+def hunt_now(generator, deadline_seconds=45):
+    """On-demand strict hunt. Finds for other tiers are filed away."""
     deadline = time.time() + deadline_seconds
     while time.time() < deadline:
-        name = generate_quad()
+        name = generator()
         with _state_lock:
-            if name in state["seen"] or name in state["handed"]:
+            if name in state["seen"] or name in state["handed"] or _in_any_pool(name):
                 continue
             seen_add(name)
-        try:
-            if verify_free(name):
-                if is_distinctive(name):
-                    with _state_lock:
-                        state["private_pool"].append(
-                            {"name": name, "found_at": int(time.time())}
-                        )
-                        state["stats"]["found"] += 1
-                        save_state()
-                    continue
-                with _state_lock:
-                    state["handed"].append(name)
-                    state["stats"]["found"] += 1
-                    state["stats"]["handed"] += 1
-                    save_state()
-                return name
-        except Exception:
+        verdict = verify_claimable(name)
+        if verdict is True:
+            key = classify(name)
+            wanted = {
+                "pool": "pool",
+                "distinctive_pool": "distinctive_pool",
+                "rare_pool": "rare_pool",
+            }
+            return name, key
+        if verdict is None:
             time.sleep(3)
-    return None
-
-
-def hunt_special_now(deadline_seconds=60):
-    """On-demand distinctive hunt for the owner."""
-    deadline = time.time() + deadline_seconds
-    while time.time() < deadline:
-        name = generate_distinctive()
-        with _state_lock:
-            if name in state["seen"] or name in state["handed"]:
-                continue
-            seen_add(name)
-        try:
-            if verify_free(name):
-                with _state_lock:
-                    state["handed"].append(name)
-                    state["stats"]["found"] += 1
-                    state["stats"]["handed"] += 1
-                    save_state()
-                return name
-        except Exception:
-            time.sleep(3)
-    return None
+    return None, None
 
 
 # ---------------------------------------------------------------------------
-# Bot UI
+# Bot
 # ---------------------------------------------------------------------------
+
+bot = telebot.TeleBot(BOT_TOKEN)
 
 WELCOME = (
     "أهلاً بيك في صياد اليوزرات 🎯\n\n"
-    "البوت ده بيصطاد يوزرات تليجرام رباعية فاضية (حرفين + رقمين) "
-    "وبيتأكد إنها فاضية فعلاً قبل ما يديهالك.\n\n"
-    "كل شخص ليه يوزر واحد في اليوم، واليوزر اللي بيطلع من البوت "
-    "مش بيطلع تاني أبداً.\n\n"
+    "البوت ده بيصطاد يوزرات تليجرام فاضية وبيتأكد إنها فاضية فعلاً "
+    "قبل ما يديهالك — مش بيبعت أي يوزر غير متاح.\n\n"
+    "🎯 يوزر عادي: واحد كل يوم\n"
+    "💎 يوزر مميز (حرفين أو رقمين متكررين): واحد كل أسبوع\n"
+    "🔥 يوزر نادر (بدون فواصل، كلمات وأسماء حلوة): واحد كل شهر\n\n"
+    "واليوزر اللي بيطلع من البوت مش بيطلع تاني أبداً.\n"
     "اختار من تحت 👇"
 )
 
 HOW_TO = (
     "إزاي تركّب اليوزر على حسابك:\n\n"
-    "1) افتح إعدادات تليجرام\n"
-    "2) دوس على اسمك / تعديل الملف الشخصي\n"
-    "3) خانة «اسم المستخدم» — اكتب اليوزر من غير @\n"
-    "4) احفظ ✅\n\n"
-    "ملحوظة: اليوزر بيبقى للي يركّبه الأول، فلو عجبك يوزر ركّبه بسرعة."
+    "1️⃣ افتح إعدادات تليجرام\n"
+    "2️⃣ دوس على اسمك / «تعديل الملف الشخصي»\n"
+    "3️⃣ في خانة «اسم المستخدم» اكتب اليوزر من غير @\n"
+    "4️⃣ دوس حفظ ✅\n\n"
+    "ركّبه بسرعة قبل ما حد ياخده!"
 )
 
 
 def main_keyboard():
-    kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(InlineKeyboardButton("🎯 هات يوزر رباعي فاضي", callback_data="find"))
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(InlineKeyboardButton("🎯 هات يوزر عادي", callback_data="find"))
+    kb.add(InlineKeyboardButton("💎 هات يوزر مميز", callback_data="distinctive"))
+    kb.add(InlineKeyboardButton("🔥 هات يوزر نادر", callback_data="rare"))
     kb.add(InlineKeyboardButton("🔍 افحص يوزر", callback_data="check"))
-    kb.add(InlineKeyboardButton("ℹ️ إزاي أركّب اليوزر؟", callback_data="how"))
+    kb.add(InlineKeyboardButton("ℹ️ إزاي أركّبه؟", callback_data="how"))
     return kb
 
 
@@ -453,119 +546,115 @@ def result_keyboard():
     return kb
 
 
-@bot.message_handler(commands=["start", "help"])
-def send_welcome(message):
-    kb = main_keyboard()
-    if message.from_user and message.from_user.id == ADMIN_CHAT_ID:
-        kb.add(InlineKeyboardButton("💎 هات يوزر مميز", callback_data="special"))
-    bot.send_message(message.chat.id, WELCOME, reply_markup=kb)
+TIERS = {
+    "daily": {
+        "pool": "pool",
+        "generator": generate_quad,
+        "limit": DAILY_LIMIT,
+        "label": "عادي",
+        "emoji": "🎯",
+        "period": "اليوم",
+        "next": "بكرة",
+    },
+    "weekly": {
+        "pool": "distinctive_pool",
+        "generator": generate_distinctive,
+        "limit": WEEKLY_LIMIT,
+        "label": "مميز",
+        "emoji": "💎",
+        "period": "الأسبوع",
+        "next": "الأسبوع الجاي",
+    },
+    "monthly": {
+        "pool": "rare_pool",
+        "generator": generate_rare,
+        "limit": MONTHLY_LIMIT,
+        "label": "نادر",
+        "emoji": "🔥",
+        "period": "الشهر",
+        "next": "الشهر الجاي",
+    },
+}
 
 
-@bot.callback_query_handler(func=lambda c: c.data == "how")
-def cb_how(call):
-    bot.answer_callback_query(call.id)
-    bot.send_message(call.message.chat.id, HOW_TO, reply_markup=main_keyboard())
+def _remaining_text(seconds_left: float) -> str:
+    days = int(seconds_left // 86400)
+    hours = int((seconds_left % 86400) // 3600)
+    if days > 0:
+        return f"{days} يوم و{hours} ساعة"
+    return f"{hours + 1} ساعة"
 
 
-@bot.callback_query_handler(func=lambda c: c.data == "check")
-def cb_check(call):
-    bot.answer_callback_query(call.id)
-    bot.send_message(call.message.chat.id, "ابعت اليوزر اللي عايز تفحصه (من غير @ أو بيها، عادي).")
-
-
-@bot.callback_query_handler(func=lambda c: c.data == "find")
-def cb_find(call):
-    bot.answer_callback_query(call.id)
-    do_find(call.message.chat.id, call.from_user.id)
-
-
-@bot.callback_query_handler(func=lambda c: c.data == "special")
-def cb_special(call):
-    bot.answer_callback_query(call.id)
-    if call.from_user.id != ADMIN_CHAT_ID:
-        return
-    do_special(call.message.chat.id)
-
-
-def do_special(chat_id):
-    """Owner-only: hand out one distinctive username."""
-    progress = bot.send_message(chat_id, "بجيبلك يوزر مميز... 💎")
-    name = take_from_private()
-    if not name:
-        name = hunt_special_now()
-    if name:
-        text = (
-            f"💎 يوزرك المميز:\n\n@{name}\n\n"
-            f"t.me/{name}\n\n"
-            f"المخزون المميز المتبقي: {len(state['private_pool'])}"
-        )
-        try:
-            bot.edit_message_text(text, chat_id, progress.message_id)
-        except Exception:
-            bot.send_message(chat_id, text)
-    else:
-        try:
-            bot.edit_message_text(
-                "الصياد لسه ملقاش يوزر مميز فاضي. جرب كمان شوية 💎",
-                chat_id,
-                progress.message_id,
-            )
-        except Exception:
-            bot.send_message(chat_id, "جرب كمان شوية 💎")
-
-
-def do_find(chat_id, user_id):
+def do_tier(chat_id, user_id, tier_key):
+    tier = TIERS[tier_key]
     now = time.time()
     is_admin = user_id == ADMIN_CHAT_ID
     with _state_lock:
-        record = state["users"].get(str(user_id))
-    if record and not is_admin and now - record["at"] < DAILY_LIMIT:
-        remaining = int((DAILY_LIMIT - (now - record["at"])) // 3600) + 1
+        record = state["users"].get(str(user_id), {}).get(tier_key)
+    if record and not is_admin and now - record["at"] < tier["limit"]:
+        left = _remaining_text(tier["limit"] - (now - record["at"]))
         bot.send_message(
             chat_id,
-            f"يوزرك بتاع النهاردة:\n\n@{record['name']}\n\n"
-            f"كل شخص ليه يوزر واحد في اليوم — تقدر تاخد يوزر جديد بعد حوالي {remaining} ساعة.",
+            f"{tier['emoji']} يوزرك الـ{tier['label']} بتاع {tier['period']}:\n\n"
+            f"@{record['name']}\n\n"
+            f"تقدر تاخد واحد جديد بعد حوالي {left}.",
             reply_markup=result_keyboard(),
         )
         return
-    progress = bot.send_message(chat_id, "بصطادلك يوزر فاضي... 🎯")
-    name = take_from_pool()
-    if not name:
-        name = hunt_now()
+    progress = bot.send_message(chat_id, f"بصطادلك يوزر {tier['label']} فاضي... {tier['emoji']}")
+    name = take_from(tier["pool"])
+    rounds = 0
+    while not name and rounds < 3:
+        rounds += 1
+        found, key = hunt_now(tier["generator"])
+        if found and key == tier["pool"]:
+            with _state_lock:
+                state["handed"].append(found)
+                state["stats"]["handed"] += 1
+                save_state()
+            name = found
+        elif found:
+            _file_found(found)  # belongs to another tier: keep it there
+            name = take_from(tier["pool"])
+        else:
+            break
     if name:
         with _state_lock:
-            state["users"][str(user_id)] = {"at": now, "name": name}
+            state["users"].setdefault(str(user_id), {})[tier_key] = {
+                "at": now,
+                "name": name,
+            }
             save_state()
         text = (
-            f"🎯 يوزرك الفاضي:\n\n@{name}\n\n"
+            f"{tier['emoji']} يوزرك الـ{tier['label']}:\n\n@{name}\n\n"
             f"t.me/{name}\n\n"
-            "ركّبه بسرعة قبل ما حد ياخده — الخطوات في زرار «إزاي أركّبه؟»\n"
-            "ده يوزرك لليوم، تقدر تاخد واحد جديد بكرة."
+            "اتأكدت إنه فاضي فعلاً قبل ما أبعتهولك. ركّبه بسرعة قبل ما حد ياخده!\n"
+            f"ده يوزرك لـ{tier['period']}، والجديد {tier['next']}."
         )
         try:
             bot.edit_message_text(text, chat_id, progress.message_id, reply_markup=result_keyboard())
         except Exception:
             bot.send_message(chat_id, text, reply_markup=result_keyboard())
     else:
+        # No verified username right now: the slot is NOT consumed.
+        text = (
+            "الصياد ملقاش يوزر فاضي متأكد منه دلوقتي. "
+            "جرب كمان شوية — حصتك لسه محفوظة ومش هتضيع."
+        )
         try:
-            bot.edit_message_text(
-                "الصياد شغال دلوقتي ولسه مجابش يوزر جديد. جرب كمان دقيقة 🙏",
-                chat_id,
-                progress.message_id,
-                reply_markup=main_keyboard(),
-            )
+            bot.edit_message_text(text, chat_id, progress.message_id, reply_markup=result_keyboard())
         except Exception:
-            bot.send_message(chat_id, "جرب كمان دقيقة 🙏", reply_markup=main_keyboard())
+            bot.send_message(chat_id, text, reply_markup=result_keyboard())
 
 
-def do_check(chat_id, raw):
-    name = raw.strip().lstrip("@").lower()
-    if not valid_username(name):
+def do_check(chat_id, raw_name):
+    name = raw_name.strip().lstrip("@").lower()
+    if not valid_telegram_format(name):
         bot.send_message(
             chat_id,
-            "اليوزر لازم يبقى من 5 لـ 32 خانة، حروف إنجليزي وأرقام وشرطة سفلية، "
-            "ويبدأ بحرف. جرب تاني.",
-            reply_markup=main_keyboard(),
+            "اليوزر ده مش بصيغة صحيحة.\n"
+            "الصيغة الصح: من 5 لـ 32 حرف، يبدأ بحرف، وحروف وأرقام وشرطة سفلية (_) بس، "
+            "ومينفعش ينتهي بشرطة سفلية أو يكون فيه شرطتين ورا بعض.",
         )
         return
     progress = bot.send_message(chat_id, f"بفحص @{name} ... 🔍")
@@ -573,69 +662,112 @@ def do_check(chat_id, raw):
         already_handed = name in state["handed"]
     if already_handed:
         text = (
-            f"@{name} طلع من البوت قبل كدا لحد تاني، "
+            f"@{name} طلع من البوت قبل كدا، "
             "واليوزر اللي بيطلع من عندنا مش بيطلع تاني أبداً."
         )
-        try:
-            bot.edit_message_text(text, chat_id, progress.message_id, reply_markup=result_keyboard())
-        except Exception:
-            bot.send_message(chat_id, text, reply_markup=result_keyboard())
+        _finish_check(chat_id, progress, text)
         return
     try:
         status, price = fragment.check(name)
     except Exception:
         status, price = None, None
-    if status == "FREE" and telegram_free(name):
+    if status == "FREE" and len(name) < 5:
+        text = (
+            f"@{name} يوزر رباعي (4 حروف). اليوزرات الرباعية مش بتتاخد ببلاش: "
+            "تليجرام بيطلب 5 حروف على الأقل، والرباعي بيتباع بس في مزادات Fragment بعملة TON."
+        )
+    elif status == "FREE" and telegram_free(name):
         if is_distinctive(name):
-            # Distinctive free usernames are reserved for the owner:
-            # file it in the private pool, never announce it publicly.
             with _state_lock:
-                if not any(p["name"] == name for p in state["private_pool"]):
-                    state["private_pool"].append(
+                if not _in_any_pool(name):
+                    state["distinctive_pool"].append(
                         {"name": name, "found_at": int(time.time())}
                     )
                 save_state()
             text = (
-                f"@{name} من فئة اليوزرات المميزة (حرفين أو رقمين متكررين)، "
-                "ودي محجوزة ومش بتطلع من البوت."
+                f"@{name} من فئة المميزة (حرف أو رقم متكرر). "
+                "المميزة بتتوزع من زرار 💎 مرة كل أسبوع، فمش هقدر أأكدلك حالته من الفحص."
             )
         else:
             with _state_lock:
-                state["handed"].append(name)  # announced as free: never repeat it
+                state["handed"].append(name)  # announced as free: never repeat
                 save_state()
             text = f"✅ @{name} فاضي!\n\nتقدر تركّبه على حسابك دلوقتي من الإعدادات."
-    elif status == "FREE":
-        text = f"⚠️ @{name} مش في مزاد، بس شكله متاخد على تليجرام. جرّب غيره."
-    elif status == "TAKEN":
-        text = f"❌ @{name} متاخد من حد تاني."
+    elif status == "TAKEN" or (status == "FREE" and not telegram_free(name)):
+        text = f"❌ @{name} متاخد خلاص."
     elif status == "AUCTION":
-        text = f"🔨 @{name} في مزاد على Fragment" + (f" — السعر الحالي {price} TON" if price else "")
-        text += f"\nhttps://fragment.com/username/{name}"
+        text = f"🔨 @{name} في مزاد على Fragment.\nأقل مزايدة: {price} TON\nfragment.com/username/{name}"
     elif status == "FOR_SALE":
-        text = f"💰 @{name} معروض للبيع على Fragment" + (f" — {price} TON" if price else "")
-        text += f"\nhttps://fragment.com/username/{name}"
+        text = f"🏷️ @{name} معروض للبيع على Fragment بـ {price} TON.\nfragment.com/username/{name}"
     elif status == "SOLD":
-        text = f"❌ @{name} اتباع قبل كدا على Fragment" + (f" بـ {price} TON" if price else "")
+        text = f"💰 @{name} اتباع قبل كدا على Fragment بـ {price} TON."
     else:
-        text = "معرفتش أفحص دلوقتي، جرب كمان شوية 🙏"
+        text = "معرفتش أوصل لنتيجة مؤكدة دلوقتي. جرب كمان دقيقة."
+    _finish_check(chat_id, progress, text)
+
+
+def _finish_check(chat_id, progress, text):
     try:
         bot.edit_message_text(text, chat_id, progress.message_id, reply_markup=result_keyboard())
     except Exception:
         bot.send_message(chat_id, text, reply_markup=result_keyboard())
 
 
-@bot.message_handler(func=lambda m: m.text and not m.text.startswith("/"))
-def handle_text(message):
+@bot.message_handler(commands=["start", "help"])
+def send_welcome(message):
+    bot.send_message(message.chat.id, WELCOME, reply_markup=main_keyboard())
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "find")
+def cb_find(call):
+    bot.answer_callback_query(call.id)
+    do_tier(call.message.chat.id, call.from_user.id, "daily")
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "distinctive")
+def cb_distinctive(call):
+    bot.answer_callback_query(call.id)
+    do_tier(call.message.chat.id, call.from_user.id, "weekly")
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "rare")
+def cb_rare(call):
+    bot.answer_callback_query(call.id)
+    do_tier(call.message.chat.id, call.from_user.id, "monthly")
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "how")
+def cb_how(call):
+    bot.answer_callback_query(call.id)
+    bot.send_message(call.message.chat.id, HOW_TO)
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "check")
+def cb_check(call):
+    bot.answer_callback_query(call.id)
+    msg = bot.send_message(call.message.chat.id, "ابعتلي اليوزر اللي عايز تفحصه 👇")
+    bot.register_next_step_handler(msg, _check_step)
+
+
+def _check_step(message):
+    if message.text:
+        do_check(message.chat.id, message.text)
+
+
+@bot.message_handler(func=lambda m: m.text and m.text.strip().startswith("@"))
+def check_direct(message):
     do_check(message.chat.id, message.text)
-
-
-# ---------------------------------------------------------------------------
-# Admin
-# ---------------------------------------------------------------------------
 
 
 def _is_admin(message):
     return message.from_user and message.from_user.id == ADMIN_CHAT_ID
+
+
+@bot.message_handler(commands=["special"])
+def send_special(message):
+    if not _is_admin(message):
+        return
+    do_tier(message.chat.id, message.from_user.id, "weekly")
 
 
 @bot.message_handler(commands=["stats"])
@@ -646,9 +778,10 @@ def send_stats(message):
     bot.reply_to(
         message,
         f"📊 الإحصائيات\n"
-        f"المخزون العام: {len(state['pool'])}/{POOL_TARGET}\n"
-        f"المخزون المميز (ليك): {len(state['private_pool'])}/{PRIVATE_POOL_TARGET}\n"
-        f"فحوصات Fragment: {fragment.checks}\n"
+        f"المخزون العادي: {len(state['pool'])}/{POOL_TARGET}\n"
+        f"المخزون المميز: {len(state['distinctive_pool'])}/{DISTINCTIVE_TARGET}\n"
+        f"المخزون النادر: {len(state['rare_pool'])}/{RARE_TARGET}\n"
+        f"Fragment: {'شغال' if fragment.last_ok else 'مش واصل'} (فحوصات: {fragment.checks})\n"
         f"يوزرات اتلاقت: {state['stats']['found']}\n"
         f"يوزرات اتسلمت: {state['stats']['handed']}\n"
         f"الصياد: {'شغال' if hunter_running else 'واقف'}\n"
@@ -660,50 +793,41 @@ def send_stats(message):
 def send_pool(message):
     if not _is_admin(message):
         return
-    public = [p["name"] for p in state["pool"]]
-    private = [p["name"] for p in state["private_pool"]]
+    def fmt(key):
+        names = [p["name"] for p in state[key]]
+        return "\n".join("@" + n for n in names) if names else "فاضي"
+
     bot.reply_to(
         message,
-        "المخزون العام:\n"
-        + ("\n".join("@" + n for n in public) if public else "فاضي")
-        + "\n\nالمخزون المميز (ليك):\n"
-        + ("\n".join("@" + n for n in private) if private else "فاضي"),
+        "المخزون العادي:\n" + fmt("pool")
+        + "\n\nالمخزون المميز:\n" + fmt("distinctive_pool")
+        + "\n\nالمخزون النادر:\n" + fmt("rare_pool"),
     )
-
-
-@bot.message_handler(commands=["special"])
-def send_special(message):
-    if not _is_admin(message):
-        return
-    do_special(message.chat.id)
-
-
-@bot.message_handler(commands=["hunt_off"])
-def hunt_off(message):
-    global hunter_running
-    if not _is_admin(message):
-        return
-    hunter_running = False
-    bot.reply_to(message, "الصياد وقف.")
 
 
 @bot.message_handler(commands=["hunt_on"])
 def hunt_on(message):
-    global hunter_running
     if not _is_admin(message):
         return
+    global hunter_running
     hunter_running = True
-    bot.reply_to(message, "الصياد اشتغل.")
+    bot.reply_to(message, "الصياد اشتغل 🎯")
+
+
+@bot.message_handler(commands=["hunt_off"])
+def hunt_off(message):
+    if not _is_admin(message):
+        return
+    global hunter_running
+    hunter_running = False
+    bot.reply_to(message, "الصياد وقف ⏸️")
 
 
 # ---------------------------------------------------------------------------
-# Web (keep-alive + self-test)
+# Health / self-test HTTP endpoints
 # ---------------------------------------------------------------------------
 
-
-@app.get("/")
-def keep_alive():
-    return "OK", 200
+app = Flask(__name__)
 
 
 @app.get("/health")
@@ -715,27 +839,28 @@ def health():
 def selftest():
     try:
         status, _ = fragment.check("qw8_9")
-        return {
-            "ok": status is not None,
-            "fragment_status_qw8_9": status,
-            "pool": len(state["pool"]),
-            "private_pool": len(state["private_pool"]),
-            "checks": fragment.checks,
-        }, 200
+        fragment_ok = status is not None
     except Exception as exc:
-        return {"ok": False, "error": str(exc)[:200]}, 200
+        return {"ok": False, "fragment_ok": False, "error": type(exc).__name__}, 200
+    return {
+        "ok": fragment_ok,
+        "fragment_ok": fragment_ok,
+        "fragment_status_qw8_9": status,
+        "pool": len(state["pool"]),
+        "distinctive_pool": len(state["distinctive_pool"]),
+        "rare_pool": len(state["rare_pool"]),
+        "checks": fragment.checks,
+        "curl_cffi": HAVE_CFFI,
+    }, 200
 
 
-def main():
-    load_state()
-    threading.Thread(target=hunter_loop, daemon=True).start()
-    port = int(os.environ.get("PORT", "8080"))
-    threading.Thread(
-        target=lambda: app.run(host="0.0.0.0", port=port), daemon=True
-    ).start()
-    print("[bot] polling started", flush=True)
-    bot.infinity_polling(timeout=30, long_polling_timeout=25)
+def _run_flask():
+    app.run(host="0.0.0.0", port=PORT)
 
 
 if __name__ == "__main__":
-    main()
+    load_state()
+    threading.Thread(target=hunter_loop, daemon=True).start()
+    threading.Thread(target=_run_flask, daemon=True).start()
+    print("[bot] polling started", flush=True)
+    bot.infinity_polling(skip_pending=True)
