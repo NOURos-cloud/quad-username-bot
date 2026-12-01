@@ -37,7 +37,7 @@ app = Flask(__name__)
 
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 POOL_TARGET = 20
-FIND_COOLDOWN = 20  # seconds between finds per user
+DAILY_LIMIT = 24 * 3600  # one username per person per day
 STARTED_AT = time.time()
 
 # ---------------------------------------------------------------------------
@@ -181,7 +181,15 @@ def valid_username(name: str) -> bool:
 
 
 _state_lock = threading.Lock()
-state = {"pool": [], "seen": [], "stats": {"found": 0, "handed": 0}, "users": {}}
+# handed: every username the bot has ever announced as free. Permanent:
+# a handed-out username is never given or announced again.
+state = {
+    "pool": [],
+    "seen": [],
+    "handed": [],
+    "stats": {"found": 0, "handed": 0},
+    "users": {},  # uid -> {"at": ts, "name": username}
+}
 
 
 def load_state():
@@ -235,7 +243,11 @@ def hunter_loop():
                 continue
             name = generate_quad()
             with _state_lock:
-                if name in state["seen"] or any(p["name"] == name for p in state["pool"]):
+                if (
+                    name in state["seen"]
+                    or name in state["handed"]
+                    or any(p["name"] == name for p in state["pool"])
+                ):
                     continue
                 seen_add(name)
             if verify_free(name):
@@ -260,10 +272,15 @@ def take_from_pool():
         try:
             if verify_free(entry["name"]):
                 with _state_lock:
+                    state["handed"].append(entry["name"])
                     state["stats"]["handed"] += 1
                     save_state()
                 return entry["name"]
         except Exception:
+            with _state_lock:
+                state["handed"].append(entry["name"])
+                state["stats"]["handed"] += 1
+                save_state()
             return entry["name"]  # Fragment hiccup: trust the pool entry
 
 
@@ -273,12 +290,13 @@ def hunt_now(deadline_seconds=45):
     while time.time() < deadline:
         name = generate_quad()
         with _state_lock:
-            if name in state["seen"]:
+            if name in state["seen"] or name in state["handed"]:
                 continue
             seen_add(name)
         try:
             if verify_free(name):
                 with _state_lock:
+                    state["handed"].append(name)
                     state["stats"]["found"] += 1
                     state["stats"]["handed"] += 1
                     save_state()
@@ -296,6 +314,8 @@ WELCOME = (
     "أهلاً بيك في صياد اليوزرات 🎯\n\n"
     "البوت ده بيصطاد يوزرات تليجرام رباعية فاضية (حرفين + رقمين) "
     "وبيتأكد إنها فاضية فعلاً قبل ما يديهالك.\n\n"
+    "كل شخص ليه يوزر واحد في اليوم، واليوزر اللي بيطلع من البوت "
+    "مش بيطلع تاني أبداً.\n\n"
     "اختار من تحت 👇"
 )
 
@@ -319,8 +339,8 @@ def main_keyboard():
 
 def result_keyboard():
     kb = InlineKeyboardMarkup(row_width=2)
-    kb.add(InlineKeyboardButton("🎯 واحد تاني", callback_data="find"))
     kb.add(InlineKeyboardButton("ℹ️ إزاي أركّبه؟", callback_data="how"))
+    kb.add(InlineKeyboardButton("🔍 افحص يوزر", callback_data="check"))
     return kb
 
 
@@ -349,22 +369,31 @@ def cb_find(call):
 
 def do_find(chat_id, user_id):
     now = time.time()
+    is_admin = user_id == ADMIN_CHAT_ID
     with _state_lock:
-        last = state["users"].get(str(user_id), 0)
-        if now - last < FIND_COOLDOWN:
-            bot.send_message(chat_id, "استنى ثواني وجرب تاني ⏳")
-            return
-        state["users"][str(user_id)] = now
-        save_state()
+        record = state["users"].get(str(user_id))
+    if record and not is_admin and now - record["at"] < DAILY_LIMIT:
+        remaining = int((DAILY_LIMIT - (now - record["at"])) // 3600) + 1
+        bot.send_message(
+            chat_id,
+            f"يوزرك بتاع النهاردة:\n\n@{record['name']}\n\n"
+            f"كل شخص ليه يوزر واحد في اليوم — تقدر تاخد يوزر جديد بعد حوالي {remaining} ساعة.",
+            reply_markup=result_keyboard(),
+        )
+        return
     progress = bot.send_message(chat_id, "بصطادلك يوزر فاضي... 🎯")
     name = take_from_pool()
     if not name:
         name = hunt_now()
     if name:
+        with _state_lock:
+            state["users"][str(user_id)] = {"at": now, "name": name}
+            save_state()
         text = (
             f"🎯 يوزرك الفاضي:\n\n@{name}\n\n"
             f"t.me/{name}\n\n"
-            "ركّبه بسرعة قبل ما حد ياخده — الخطوات في زرار «إزاي أركّبه؟»"
+            "ركّبه بسرعة قبل ما حد ياخده — الخطوات في زرار «إزاي أركّبه؟»\n"
+            "ده يوزرك لليوم، تقدر تاخد واحد جديد بكرة."
         )
         try:
             bot.edit_message_text(text, chat_id, progress.message_id, reply_markup=result_keyboard())
@@ -393,11 +422,26 @@ def do_check(chat_id, raw):
         )
         return
     progress = bot.send_message(chat_id, f"بفحص @{name} ... 🔍")
+    with _state_lock:
+        already_handed = name in state["handed"]
+    if already_handed:
+        text = (
+            f"@{name} طلع من البوت قبل كدا لحد تاني، "
+            "واليوزر اللي بيطلع من عندنا مش بيطلع تاني أبداً."
+        )
+        try:
+            bot.edit_message_text(text, chat_id, progress.message_id, reply_markup=result_keyboard())
+        except Exception:
+            bot.send_message(chat_id, text, reply_markup=result_keyboard())
+        return
     try:
         status, price = fragment.check(name)
     except Exception:
         status, price = None, None
     if status == "FREE" and telegram_free(name):
+        with _state_lock:
+            state["handed"].append(name)  # announced as free: never repeat it
+            save_state()
         text = f"✅ @{name} فاضي!\n\nتقدر تركّبه على حسابك دلوقتي من الإعدادات."
     elif status == "FREE":
         text = f"⚠️ @{name} مش في مزاد، بس شكله متاخد على تليجرام. جرّب غيره."
