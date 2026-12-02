@@ -320,13 +320,17 @@ def _is_keyboard_walk(name: str) -> bool:
 def is_rare_worthy(name: str) -> bool:
     """Rare tier bar (owner's rule: EVERY username must show
     distinctiveness — repetition and letter/digit similarity).
-    A rare name is a 5-char no-separator name that is distinctive,
-    patterned (sequence/palindrome/keyboard walk), or a meaningful
+    A rare name is a 5-char name that is signature-similar
+    (similar everywhere except one character, underscore allowed
+    as that one difference), distinctive, patterned
+    (sequence/palindrome/keyboard walk), or a meaningful
     word / famous name (optionally with a similar-shape digit)."""
-    if "_" in name or len(name) != 5:
+    if len(name) != 5:
         return False
     if is_rare_similar(name):
         return True
+    if "_" in name:
+        return False
     if is_distinctive(name):
         return True
     if name == name[::-1] or _has_sequence(name) or _is_keyboard_walk(name):
@@ -411,10 +415,15 @@ def generate_similar2() -> str:
             f"{a}{b}{d}{x}{y}",    # two outsiders
             f"{a}{x}{d}{b}{y}",
             f"{a}{a}{d}{x}{b}",
-            f"{a}_{b}{d}{x}",      # underscore variant (5 chars)
+            f"{a}_{b}{d}{x}",      # underscore variants (5 chars)
+            f"{a}{b}_{d}{x}",
+            f"{a}{d}_{a}{x}",
+            f"{a}_{a}{d}{x}",
             f"{xl}{a}{b}{d}{a}",   # outsider letter leads
         ]
-        name = random.choices(patterns, weights=[3, 3, 2, 2, 2, 2, 1, 1])[0].lower()
+        name = random.choices(
+            patterns, weights=[3, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1]
+        )[0].lower()
         if is_similar2(name):
             return name
     # Guaranteed fallback: master family, o+0 pair, repeated frame
@@ -501,12 +510,25 @@ def _stylish() -> str:
 
 
 def is_rare_similar(name: str) -> bool:
-    """Rare signature style (owner's idea): 5 chars, no separator,
-    FOUR characters from one glyph-lookalike family and exactly ONE
-    outsider character breaking the pattern — similar everywhere
-    except one letter. Needs a family digit and a repeated family
-    letter."""
-    if "_" in name or len(name) != 5:
+    """Rare signature style (owner's idea): similar in every
+    character except ONE. Two forms, both 5 chars:
+    (a) no separator: FOUR characters from one glyph-lookalike
+        family and exactly ONE outsider character;
+    (b) one underscore: the four glyphs all from one family and
+        the underscore itself is the single difference.
+    Both need a family digit and a repeated family letter."""
+    if len(name) != 5:
+        return False
+    if "_" in name:
+        if name.count("_") != 1 or name.startswith("_") or name.endswith("_"):
+            return False
+        core = name.replace("_", "").upper()
+        for fam in _LOOKALIKE_FAMILIES:
+            if all(c in fam for c in core):
+                fam_digits = [c for c in core if c.isdigit()]
+                fam_letters = [c for c in core if c.isalpha()]
+                if fam_digits and len(fam_letters) != len(set(fam_letters)):
+                    return True
         return False
     core = name.upper()
     for fam in _LOOKALIKE_FAMILIES:
@@ -541,8 +563,12 @@ def generate_rare_similar() -> str:
         f"{a}{b}{x}{d}{a}",    # outsider middle
         f"{a}{a}{d}{x}{b}",    # double head + outsider
         f"{xl}{a}{b}{d}{a}",   # outsider letter leads
+        f"{a}{b}_{d}{a}",      # underscore is the one difference
+        f"{a}{d}_{a}{b}",
+        f"{a}_{b}{d}{a}",
+        f"{a}{b}{d}_{a}",
     ]
-    return random.choices(patterns, weights=[3, 3, 2, 2, 2, 1])[0].lower()
+    return random.choices(patterns, weights=[3, 3, 2, 2, 2, 1, 2, 2, 2, 1])[0].lower()
 
 
 def generate_rare() -> str:
@@ -1002,7 +1028,7 @@ WELCOME = (
     "قبل ما يديهالك — مش بيبعت أي يوزر غير متاح.\n\n"
     "🎯 يوزر عادي: واحد كل يوم\n"
     "💎 يوزر مميز (حروف متشابهة ورقم شبه حرفها، اختلاف في حرفين بالكتير): واحد كل أسبوع\n"
-    "🔥 يوزر نادر (5 حروف متشابهة كلها إلا حرف واحد): واحد كل شهر\n\n"
+    "🔥 يوزر نادر (5 حروف متشابهة كلها إلا حرف واحد، وممكن فاصلة _): واحد كل شهر\n\n"
     "واليوزر اللي بيطلع من البوت مش بيطلع تاني أبداً.\n"
     "اختار من تحت 👇"
 )
