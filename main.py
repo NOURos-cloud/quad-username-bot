@@ -211,8 +211,9 @@ def generate_hl0hi() -> str:
         f"{a}{b}{d}{a}{c}{b}",    # 6-char frame (very distinctive only)
         f"{a}{b}{d2}{d}{a}{c}",   # 6-char, two family digits
     ]
-    # Owner's rule: 5 chars is the standard; 6 only when very distinctive.
-    return random.choices(patterns, weights=[3, 3, 3, 2, 3, 1, 1])[0].lower()
+    # Owner's rule: 5 chars is the standard and the hunting focus;
+    # 6 chars only as a rare ceiling when very distinctive.
+    return random.choices(patterns, weights=[4, 4, 4, 3, 4, 1, 1])[0].lower()
 
 
 def is_lookalike(name: str) -> bool:
@@ -236,24 +237,23 @@ def generate_til1() -> str:
     """T_I_l1 style (the owner's own username): single vertical-glyph
     letters separated by underscores, ending in a lookalike letter+digit
     pair (l1 / i1 / o0). One glyph family throughout — the same visual
-    stroke repeated. 5-6 chars."""
+    stroke repeated. 5 chars is the standard; the 6-char canonical
+    L_L_l1 form is a rare ceiling only."""
     verticals = "tilh"
     a = random.choice(verticals)
     b = random.choice(verticals)
     end = random.choice(["l1", "l1", "i1", "l1", "i1"])
     patterns = [
-        f"{a}_{b}_{end}",      # T_I_l1 canonical
-        f"{a}_{b}_{end}",
-        f"{a}{b}_{end}",       # TI_l1 (5 chars)
-        f"{a}_{a}_{end}",      # repeated frame: T_T_l1
-        f"{a}_{b}_{a}1",       # T_I_T1
-        f"{end}_{a}_{b}",      # l1_T_I
-        f"{a}_{end}_{b}",      # T_l1_I
-        f"{a}_{b}_o0",         # oval-family ending
-        f"{a}_o0_{b}",
-        f"{a}{b}{end}{b}",     # no-separator blend: TIl1I (5 chars)
+        f"{a}{b}_{end}",       # TI_l1 (5)
+        f"{a}_{end}{b}",       # T_l1I (5)
+        f"{a}_{b}{end[0]}1",   # T_Il1 (5)
+        f"{a}{a}_{end}",       # TT_l1 repeated frame (5)
+        f"{end}_{a}{b}",       # l1_TI (5)
+        f"{a}{b}{end}{b}",     # no-separator blend: TIl1I (5)
+        f"{a}_{b}_o0",         # oval ending (6, ceiling)
+        f"{a}_{b}_{end}",      # T_I_l1 canonical (6, ceiling)
     ]
-    return random.choices(patterns, weights=[4, 4, 3, 2, 2, 1, 1, 1, 1, 2])[0]
+    return random.choices(patterns, weights=[4, 3, 2, 3, 2, 2, 1, 1])[0]
 
 
 def generate_lookalike() -> str:
