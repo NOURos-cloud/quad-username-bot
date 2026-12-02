@@ -259,10 +259,61 @@ def is_distinctive(name: str) -> bool:
     return is_lookalike(name)
 
 
+_KEYBOARD_ROWS = ("qwertyuiop", "asdfghjkl", "zxcvbnm")
+
+
+def _has_sequence(name: str) -> bool:
+    """3+ consecutive letters (abc) or digits (123) in order."""
+    for i in range(len(name) - 2):
+        a, b, c = name[i], name[i + 1], name[i + 2]
+        if a.isalpha() and b.isalpha() and c.isalpha():
+            if ord(b) - ord(a) == 1 and ord(c) - ord(b) == 1:
+                return True
+            if ord(a) - ord(b) == 1 and ord(b) - ord(c) == 1:
+                return True
+        if a.isdigit() and b.isdigit() and c.isdigit():
+            if int(b) - int(a) == 1 and int(c) - int(b) == 1:
+                return True
+            if int(a) - int(b) == 1 and int(b) - int(c) == 1:
+                return True
+    return False
+
+
+def _is_keyboard_walk(name: str) -> bool:
+    for row in _KEYBOARD_ROWS:
+        for i in range(len(name) - 3):
+            if name[i : i + 4] in row or name[i : i + 4] in row[::-1]:
+                return True
+    return False
+
+
+def is_rare_worthy(name: str) -> bool:
+    """Rare tier bar (owner's rule: EVERY username must show
+    distinctiveness — repetition and letter/digit similarity).
+    A rare name is a 5-char no-separator name that is distinctive,
+    patterned (sequence/palindrome/keyboard walk), or a meaningful
+    word / famous name (optionally with a similar-shape digit)."""
+    if "_" in name or len(name) != 5:
+        return False
+    if is_distinctive(name):
+        return True
+    if name == name[::-1] or _has_sequence(name) or _is_keyboard_walk(name):
+        return True
+    base = name.rstrip("0123456789")
+    if name in MEANINGFUL_WORDS or name in FAMOUS_NAMES:
+        return True
+    if len(base) >= 3 and (base in MEANINGFUL_WORDS or base in FAMOUS_NAMES):
+        return True
+    return False
+
+
 def generate_distinctive() -> str:
+    # Hl0HI-style glyph similarity leads (owner's gold standard);
+    # underscore quads must carry a repeated LETTER, or a repeated
+    # digit that echoes a letter's shape.
     kind = random.choices(
         ["hl0hi", "lookalike", "quad_letters", "quad_digits", "quad_both", "plain"],
-        weights=[4, 2, 3, 3, 3, 3],
+        weights=[6, 3, 3, 1, 3, 2],
     )[0]
     if kind == "hl0hi":
         return generate_hl0hi()
@@ -270,15 +321,16 @@ def generate_distinctive() -> str:
         return generate_lookalike()
     if kind == "quad_letters":
         l = random.choice(_LETTERS)
-        d1, d2 = random.choice(_DIGITS), random.choice(_DIGITS)
+        d1 = _sim_digit(l)
+        d2 = random.choice(_DIGITS)
         return random.choice([f"{l}{l}_{d1}{d2}", f"{l}{l}{d1}_{d2}"])
     if kind == "quad_digits":
         l1, l2 = random.choice(_LETTERS), random.choice(_LETTERS)
-        d = random.choice(_DIGITS)
+        d = _sim_digit(l1 + l2)
         return random.choice([f"{l1}{l2}_{d}{d}", f"{l1}{l2}{d}_{d}"])
     if kind == "quad_both":
         l = random.choice(_LETTERS)
-        d = random.choice(_DIGITS)
+        d = _sim_digit(l)
         return random.choice([f"{l}{l}_{d}{d}", f"{l}{l}{d}_{d}"])
     # plain 5-char distinctive: double letter or double digit, no separator;
     # digits echo a letter's shape (similarity rule)
@@ -323,8 +375,8 @@ def _stylish() -> str:
     templates = ["LLDLL", "LDLLL", "LLLDL", "LLDLLL", "LDLLLL", "LLLDLL"]
     template = random.choices(templates, weights=[3, 3, 3, 1, 1, 1])[0]
     letters = [random.choice(consonants + vowels) for _ in template if _ == "L"]
-    # repetition: echo one letter into another letter slot
-    if len(letters) >= 3 and random.random() < 0.6:
+    # repetition is mandatory: echo one letter into another letter slot
+    if len(letters) >= 3:
         src = random.randrange(len(letters))
         dst = random.choice([i for i in range(len(letters)) if i != src])
         letters[dst] = letters[src]
@@ -341,42 +393,41 @@ def _stylish() -> str:
 
 
 def generate_rare() -> str:
-    """No-separator 5-6 char candidates: stylish, patterned, meaningful,
-    famous, random."""
-    kind = random.choices(
-        ["stylish", "patterned", "word", "name", "random"], weights=[4, 3, 3, 2, 2]
-    )[0]
-    if kind == "stylish":
-        return _stylish()
-    if kind == "patterned":
-        return _patterned()
-    if kind == "word":
-        return random.choice(MEANINGFUL_WORDS)
-    if kind == "name":
-        return random.choice(FAMOUS_NAMES)
-    template = random.choice(["LLLDD", "LLDDD", "LLLLD", "LLDLD", "LDLDD"])
-    letters = [random.choice(_LETTERS) for c in template if c == "L"]
-    chars, li = [], 0
-    for c in template:
-        if c == "L":
-            chars.append(letters[li])
-            li += 1
+    """No-separator 5-char candidates that ALWAYS show distinctiveness:
+    stylish (repeated letter + similar-shape digit), patterned,
+    meaningful words, famous names. No plain random names."""
+    for _ in range(30):
+        kind = random.choices(
+            ["stylish", "patterned", "word", "name"], weights=[4, 3, 3, 2]
+        )[0]
+        if kind == "stylish":
+            name = _stylish()
+        elif kind == "patterned":
+            name = _patterned()
+        elif kind == "word":
+            name = random.choice(MEANINGFUL_WORDS)
         else:
-            chars.append(_sim_digit("".join(letters)))
-    return "".join(chars)
+            name = random.choice(FAMOUS_NAMES)
+        if is_rare_worthy(name):
+            return name
+    return _patterned()
 
 
-def classify(name: str) -> str:
+def classify(name: str):
     """Which pool a verified-free username belongs to. Owner's length
     rule: 5 chars is the premium standard; a 6-char name counts as rare
-    only when very distinctive, otherwise it is a regular (daily) name."""
+    only when very distinctive, otherwise it is a regular (daily) name.
+    A plain 5-char no-separator name with no distinctiveness belongs
+    nowhere (None) — every tier must show repetition/similarity."""
     if is_distinctive(name):
         return "distinctive_pool"
     if "_" in name:
         return "pool"
     if len(name) >= 6:
         return "pool"
-    return "rare_pool"
+    if is_rare_worthy(name):
+        return "rare_pool"
+    return None
 
 
 _FORMAT_RE = re.compile(r"^[a-z][a-z0-9_]{3,31}$")
@@ -618,6 +669,29 @@ def load_state():
                 p if isinstance(p, dict) else {"name": p, "found_at": int(time.time())}
                 for p in state[key]
             ]
+        # quality purge: re-file every pooled name through classify()
+        # so each sits in the tier its distinctiveness earns; names
+        # with no distinctiveness are dropped (they stay in "seen"
+        # and are never re-hunted). Owner's rule: repetition +
+        # similarity everywhere.
+        refilled = {"pool": [], "distinctive_pool": [], "rare_pool": []}
+        dropped = 0
+        for key in ("pool", "distinctive_pool", "rare_pool"):
+            for p in state[key]:
+                dest = classify(p["name"])
+                if dest is None:
+                    dropped += 1
+                else:
+                    refilled[dest].append(p)
+        for key in refilled:
+            if len(refilled[key]) != len(state[key]):
+                print(
+                    f"[state] {key}: {len(state[key])} -> {len(refilled[key])} after quality purge",
+                    flush=True,
+                )
+            state[key] = refilled[key]
+        if dropped:
+            print(f"[state] purged {dropped} weak pooled names", flush=True)
     except Exception:
         pass
 
@@ -658,6 +732,9 @@ hunter_running = True
 
 def _file_found(name: str):
     key = classify(name)
+    if key is None:
+        print(f"[hunter] dropped @{name} (no distinctiveness)", flush=True)
+        return
     with _state_lock:
         state[key].append({"name": name, "found_at": int(time.time())})
         state["stats"]["found"] += 1
@@ -697,7 +774,14 @@ def hunter_loop():
 
 def take_from(pool_key: str):
     """Pop a username from a pool, strictly re-verified at handout.
-    Unverifiable entries stay in the pool; dead entries are dropped."""
+    Unverifiable entries stay in the pool; dead entries are dropped.
+    Entries failing the tier's distinctiveness bar are dropped too."""
+    bars = {
+        "distinctive_pool": is_distinctive,
+        "rare_pool": is_rare_worthy,
+        "pool": lambda n: ("_" in n or len(n) >= 6) and not is_distinctive(n),
+    }
+    bar = bars.get(pool_key)
     tried = 0
     while True:
         with _state_lock:
@@ -706,6 +790,9 @@ def take_from(pool_key: str):
                 return None
             entry = pool.pop(0)
             save_state()
+        if bar is not None and not bar(entry["name"]):
+            print(f"[handout] dropped weak @{entry['name']} from {pool_key}", flush=True)
+            continue
         verdict = verify_claimable(entry["name"])
         if verdict is True:
             with _state_lock:
@@ -734,11 +821,8 @@ def hunt_now(generator, deadline_seconds=45):
         verdict = verify_claimable(name)
         if verdict is True:
             key = classify(name)
-            wanted = {
-                "pool": "pool",
-                "distinctive_pool": "distinctive_pool",
-                "rare_pool": "rare_pool",
-            }
+            if key is None:
+                continue  # verified free but not distinctive enough for any tier
             return name, key
         if verdict is None:
             time.sleep(3)
@@ -757,7 +841,7 @@ WELCOME = (
     "قبل ما يديهالك — مش بيبعت أي يوزر غير متاح.\n\n"
     "🎯 يوزر عادي: واحد كل يوم\n"
     "💎 يوزر مميز (حرفين أو رقمين متكررين): واحد كل أسبوع\n"
-    "🔥 يوزر نادر (بدون فواصل، كلمات وأسماء حلوة): واحد كل شهر\n\n"
+    "🔥 يوزر نادر (5 حروف بدون فواصل: تكرار وتشابه وكلمات حلوة): واحد كل شهر\n\n"
     "واليوزر اللي بيطلع من البوت مش بيطلع تاني أبداً.\n"
     "اختار من تحت 👇"
 )
