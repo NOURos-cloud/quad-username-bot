@@ -160,7 +160,7 @@ def _sim_digit(letters: str) -> str:
 # Glyph-lookalike families (Hl0HI style): characters that visually resemble
 # each other. Compared case-insensitively (Telegram usernames are).
 _LOOKALIKE_FAMILIES = [
-    set("HIL10O"),  # master family: Hl0HI lives here (verticals + oval)
+    set("HIL10OT"),  # master family: Hl0HI + T_I_l1 live here (verticals + oval)
     set("O0Q"),
     set("S5"),
     set("Z2"),
@@ -216,14 +216,44 @@ def generate_hl0hi() -> str:
 
 
 def is_lookalike(name: str) -> bool:
-    """Hl0HI-style: at least 3 characters from one glyph-lookalike family
-    (counting repeats), 5-6 chars, no separator."""
+    """Glyph-lookalike name: at least 3 characters from one lookalike
+    family (counting repeats) including a family digit. Underscores
+    are ignored, so T_I_l1 counts (T, I, L, 1 — one vertical-glyph
+    family). Core length 4-6."""
     core = name.replace("_", "").upper()
-    if "_" in name or not (5 <= len(core) <= 6):
+    if not (4 <= len(core) <= 6):
         return False
-    return any(
-        sum(1 for c in core if c in fam) >= 3 for fam in _LOOKALIKE_FAMILIES
-    )
+    for fam in _LOOKALIKE_FAMILIES:
+        fam_digits = [c for c in fam if c.isdigit()]
+        if sum(1 for c in core if c in fam) >= 3 and any(
+            c in fam_digits for c in core
+        ):
+            return True
+    return False
+
+
+def generate_til1() -> str:
+    """T_I_l1 style (the owner's own username): single vertical-glyph
+    letters separated by underscores, ending in a lookalike letter+digit
+    pair (l1 / i1 / o0). One glyph family throughout — the same visual
+    stroke repeated. 5-6 chars."""
+    verticals = "tilh"
+    a = random.choice(verticals)
+    b = random.choice(verticals)
+    end = random.choice(["l1", "l1", "i1", "l1", "i1"])
+    patterns = [
+        f"{a}_{b}_{end}",      # T_I_l1 canonical
+        f"{a}_{b}_{end}",
+        f"{a}{b}_{end}",       # TI_l1 (5 chars)
+        f"{a}_{a}_{end}",      # repeated frame: T_T_l1
+        f"{a}_{b}_{a}1",       # T_I_T1
+        f"{end}_{a}_{b}",      # l1_T_I
+        f"{a}_{end}_{b}",      # T_l1_I
+        f"{a}_{b}_o0",         # oval-family ending
+        f"{a}_o0_{b}",
+        f"{a}{b}{end}{b}",     # no-separator blend: TIl1I (5 chars)
+    ]
+    return random.choices(patterns, weights=[4, 4, 3, 2, 2, 1, 1, 1, 1, 2])[0]
 
 
 def generate_lookalike() -> str:
@@ -312,11 +342,13 @@ def generate_distinctive() -> str:
     # underscore quads must carry a repeated LETTER, or a repeated
     # digit that echoes a letter's shape.
     kind = random.choices(
-        ["hl0hi", "lookalike", "quad_letters", "quad_digits", "quad_both", "plain"],
-        weights=[6, 3, 3, 1, 3, 2],
+        ["hl0hi", "til1", "lookalike", "quad_letters", "quad_digits", "quad_both", "plain"],
+        weights=[5, 5, 3, 2, 1, 2, 1],
     )[0]
     if kind == "hl0hi":
         return generate_hl0hi()
+    if kind == "til1":
+        return generate_til1()
     if kind == "lookalike":
         return generate_lookalike()
     if kind == "quad_letters":
