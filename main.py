@@ -395,10 +395,57 @@ state = {
 }
 
 
+UPSTASH_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+UPSTASH_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+UPSTASH_KEY = "quadbot:state"
+
+
+def _upstash_get():
+    """Load state JSON from Upstash Redis (REST). None when unset/empty."""
+    if not UPSTASH_URL or not UPSTASH_TOKEN:
+        return None
+    resp = requests.get(
+        f"{UPSTASH_URL}/get/{UPSTASH_KEY}",
+        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    result = resp.json().get("result")
+    if not result:
+        return None
+    return json.loads(result)
+
+
+def _upstash_set():
+    if not UPSTASH_URL or not UPSTASH_TOKEN:
+        return
+    resp = requests.post(
+        f"{UPSTASH_URL}/set/{UPSTASH_KEY}",
+        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
+        data=json.dumps(state),
+        timeout=15,
+    )
+    resp.raise_for_status()
+
+
 def load_state():
+    data = None
     try:
-        with open(STATE_FILE, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+        data = _upstash_get()
+        if data:
+            print("[state] loaded from Upstash", flush=True)
+    except Exception as exc:
+        print(f"[state] Upstash load failed: {exc}", flush=True)
+    if data is None:
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            print("[state] loaded from seed file", flush=True)
+        except Exception:
+            data = None
+    if data is None:
+        return
+    try:
         for key in state:
             if key in data:
                 state[key] = data[key]
@@ -408,15 +455,28 @@ def load_state():
         for uid, rec in list(state["users"].items()):
             if isinstance(rec, dict) and "at" in rec:  # old flat daily record
                 state["users"][uid] = {"daily": rec}
+        # normalize pool entries to {"name": ..., "found_at": ...}
+        for key in ("pool", "distinctive_pool", "rare_pool"):
+            state[key] = [
+                p if isinstance(p, dict) else {"name": p, "found_at": int(time.time())}
+                for p in state[key]
+            ]
     except Exception:
         pass
 
 
 def save_state():
-    tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
-    os.replace(tmp, STATE_FILE)
+    try:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, STATE_FILE)
+    except Exception:
+        pass
+    try:
+        _upstash_set()
+    except Exception as exc:
+        print(f"[state] Upstash save failed: {exc}", flush=True)
 
 
 def seen_add(name: str):
