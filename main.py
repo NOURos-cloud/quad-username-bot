@@ -116,7 +116,7 @@ def _digits_of(name):
 # Glyph-lookalike families (Hl0HI style): characters that visually resemble
 # each other. Compared case-insensitively (Telegram usernames are).
 _LOOKALIKE_FAMILIES = [
-    set("HIL1"),
+    set("HIL10O"),  # master family: Hl0HI lives here (verticals + oval)
     set("O0Q"),
     set("S5"),
     set("Z2"),
@@ -127,6 +127,47 @@ _LOOKALIKE_FAMILIES = [
     set("T7"),
     set("UV"),
 ]
+
+
+def is_hl0hi_style(name: str) -> bool:
+    """Exact Hl0HI style: EVERY character (letters AND digits together)
+    from ONE glyph-lookalike family, a family digit woven in, and a
+    repeated letter framing it. 5-6 chars, no separator."""
+    if "_" in name:
+        return False
+    core = name.upper()
+    if not (5 <= len(core) <= 6):
+        return False
+    letters = [c for c in core if c.isalpha()]
+    digits = [c for c in core if c.isdigit()]
+    if not digits or len(letters) == len(set(letters)):
+        return False  # needs a digit and a repeated letter (the frame)
+    return any(all(c in fam for c in core) for fam in _LOOKALIKE_FAMILIES)
+
+
+def generate_hl0hi() -> str:
+    """Hl0HI-exact names: one lookalike family for letters+digits alike,
+    digit in the middle, repeated-letter frame. Master family weighted
+    highest — it is the richest (H, I, L, 1, 0, O)."""
+    fams = [f for f in _LOOKALIKE_FAMILIES if any(c.isdigit() for c in f)]
+    fam = random.choices(fams, weights=[6] + [1] * (len(fams) - 1))[0]
+    letters = [c for c in fam if c.isalpha()]
+    digits = [c for c in fam if c.isdigit()]
+    a = random.choice(letters)
+    b = random.choice(letters)
+    c = random.choice(letters)
+    d = random.choice(digits)
+    d2 = random.choice(digits)
+    patterns = [
+        f"{a}{b}{d}{a}{c}",       # Hl0HI: frame A..A, digit middle
+        f"{a}{b}{d}{b}{a}",       # mirror
+        f"{a}{b}{d}{a}{b}",       # frame + echo
+        f"{a}{a}{d}{b}{c}",       # double head
+        f"{a}{b}{d}{c}{a}",       # frame, digit middle
+        f"{a}{b}{d}{a}{c}{b}",    # 6-char frame
+        f"{a}{b}{d2}{d}{a}{c}",   # 6-char, two family digits
+    ]
+    return random.choice(patterns).lower()
 
 
 def is_lookalike(name: str) -> bool:
@@ -175,9 +216,11 @@ def is_distinctive(name: str) -> bool:
 
 def generate_distinctive() -> str:
     kind = random.choices(
-        ["lookalike", "quad_letters", "quad_digits", "quad_both", "plain"],
-        weights=[3, 3, 3, 3, 3],
+        ["hl0hi", "lookalike", "quad_letters", "quad_digits", "quad_both", "plain"],
+        weights=[4, 2, 3, 3, 3, 3],
     )[0]
+    if kind == "hl0hi":
+        return generate_hl0hi()
     if kind == "lookalike":
         return generate_lookalike()
     if kind == "quad_letters":
