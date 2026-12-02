@@ -113,17 +113,73 @@ def _digits_of(name):
     return [c for c in name if c.isdigit()]
 
 
+# Glyph-lookalike families (Hl0HI style): characters that visually resemble
+# each other. Compared case-insensitively (Telegram usernames are).
+_LOOKALIKE_FAMILIES = [
+    set("HIL1"),
+    set("O0Q"),
+    set("S5"),
+    set("Z2"),
+    set("B8"),
+    set("G69"),
+    set("A4"),
+    set("E3"),
+    set("T7"),
+    set("UV"),
+]
+
+
+def is_lookalike(name: str) -> bool:
+    """Hl0HI-style: at least 3 characters from one glyph-lookalike family
+    (counting repeats), 5-6 chars, no separator."""
+    core = name.replace("_", "").upper()
+    if "_" in name or not (5 <= len(core) <= 6):
+        return False
+    return any(
+        sum(1 for c in core if c in fam) >= 3 for fam in _LOOKALIKE_FAMILIES
+    )
+
+
+def generate_lookalike() -> str:
+    """Hl0HI-style names: lookalike glyphs, a digit woven in, framed or
+    mirrored repeats. 5-6 chars, no separator, starts with a letter."""
+    fam = random.choice(_LOOKALIKE_FAMILIES)
+    letters = [c for c in fam if c.isalpha()]
+    digits = [c for c in fam if c.isdigit()]
+    a = random.choice(letters)
+    b = random.choice(letters)
+    d = random.choice(digits) if digits else random.choice(_DIGITS)
+    d2 = random.choice(_DIGITS)
+    patterns = [
+        f"{a}{b}{d}{a}{b}",          # frame: Hl0HI
+        f"{a}{b}{d}{b}{a}",          # mirror
+        f"{a}{a}{d}{b}{b}",          # double pairs
+        f"{a}{d}{a}{d}{b}",          # alternating
+        f"{a}{b}{d}{a}{d2}{b}",      # 6-char frame
+        f"{a}{b}{b}{d}{a}",          # inner double
+        f"{a}{d}{b}{b}{a}{d2}",      # 6-char mirror-ish
+    ]
+    name = random.choice(patterns)
+    return name.lower()
+
+
 def is_distinctive(name: str) -> bool:
-    """Distinctive: a repeated letter or a repeated digit (aa, 11, ...)."""
+    """Distinctive: a repeated letter/digit (aa, 11, ...), or an
+    Hl0HI-style glyph-lookalike name."""
     letters = _letters_of(name)
     digits = _digits_of(name)
-    return len(letters) != len(set(letters)) or len(digits) != len(set(digits))
+    if len(letters) != len(set(letters)) or len(digits) != len(set(digits)):
+        return True
+    return is_lookalike(name)
 
 
 def generate_distinctive() -> str:
     kind = random.choices(
-        ["quad_letters", "quad_digits", "quad_both", "plain"], weights=[3, 3, 3, 3]
+        ["lookalike", "quad_letters", "quad_digits", "quad_both", "plain"],
+        weights=[3, 3, 3, 3, 3],
     )[0]
+    if kind == "lookalike":
+        return generate_lookalike()
     if kind == "quad_letters":
         l = random.choice(_LETTERS)
         d1, d2 = random.choice(_DIGITS), random.choice(_DIGITS)
