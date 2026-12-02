@@ -325,6 +325,8 @@ def is_rare_worthy(name: str) -> bool:
     word / famous name (optionally with a similar-shape digit)."""
     if "_" in name or len(name) != 5:
         return False
+    if is_rare_similar(name):
+        return True
     if is_distinctive(name):
         return True
     if name == name[::-1] or _has_sequence(name) or _is_keyboard_walk(name):
@@ -337,44 +339,118 @@ def is_rare_worthy(name: str) -> bool:
     return False
 
 
+# Letter -> digit glyph twins: when a letter appears, its lookalike
+# digit belongs with it (o with 0, l/i with 1, s with 5, ...).
+_GLYPH_TWINS = {
+    "o": "0", "q": "0", "l": "1", "i": "1", "z": "2", "e": "3",
+    "a": "4", "s": "5", "g": "6", "t": "7", "b": "8",
+}
+
+
+def _has_glyph_pair(core: str) -> bool:
+    """True when some letter in core appears together with its
+    lookalike digit twin (o+0, l+1, s+5, ...)."""
+    low = core.lower()
+    return any(
+        letter in low and twin in low for letter, twin in _GLYPH_TWINS.items()
+    )
+
+
+def is_similar2(name: str) -> bool:
+    """Distinctive signature style (owner's rule): similar everywhere
+    with at most TWO differing characters — at least 3 characters
+    from one glyph-lookalike family, at most 2 outsiders, a family
+    digit, a letter+digit glyph pair (o with 0), and a repeated
+    letter or near-total family dominance. Underscores ignored."""
+    core = name.replace("_", "").upper()
+    if not (4 <= len(core) <= 6):
+        return False
+    if not _has_glyph_pair(core):
+        return False
+    letters = [c for c in core if c.isalpha()]
+    repeated = len(letters) != len(set(letters))
+    for fam in _LOOKALIKE_FAMILIES:
+        fam_count = sum(1 for c in core if c in fam)
+        outsiders = len(core) - fam_count
+        has_fam_digit = any(c in fam and c.isdigit() for c in core)
+        if fam_count >= 3 and outsiders <= 2 and has_fam_digit:
+            if repeated or fam_count >= 4:
+                return True
+    return False
+
+
+def is_distinctive_tier(name: str) -> bool:
+    """The distinctive pool's bar: the similar-with-at-most-two-
+    differences style, or the exact Hl0HI style."""
+    return is_similar2(name) or is_hl0hi_style(name)
+
+
+def generate_similar2() -> str:
+    """Distinctive signature names: one glyph family, a letter+digit
+    glyph pair woven in, and at most two outsider characters.
+    Always passes is_similar2."""
+    fams = [f for f in _LOOKALIKE_FAMILIES if any(c.isdigit() for c in f)]
+    for _ in range(50):
+        fam = random.choices(fams, weights=[6] + [1] * (len(fams) - 1))[0]
+        letters = [c for c in fam if c.isalpha()]
+        digits = [c for c in fam if c.isdigit()]
+        a = random.choice(letters)
+        b = random.choice(letters)
+        # digit = glyph twin of a used letter when possible (o -> 0)
+        twin = _GLYPH_TWINS.get(a.lower()) or _GLYPH_TWINS.get(b.lower())
+        d = twin if twin in digits else random.choice(digits)
+        out_letters = [c for c in _LETTERS if c.upper() not in fam]
+        out_any = [c for c in (_LETTERS + _DIGITS) if c.upper() not in fam]
+        x = random.choice(out_any)
+        y = random.choice(out_any)
+        xl = random.choice(out_letters)
+        patterns = [
+            f"{a}{b}{d}{a}{x}",    # one outsider
+            f"{a}{b}{d}{x}{a}",
+            f"{a}{x}{d}{a}{b}",
+            f"{a}{b}{d}{x}{y}",    # two outsiders
+            f"{a}{x}{d}{b}{y}",
+            f"{a}{a}{d}{x}{b}",
+            f"{a}_{b}{d}{x}",      # underscore variant (5 chars)
+            f"{xl}{a}{b}{d}{a}",   # outsider letter leads
+        ]
+        name = random.choices(patterns, weights=[3, 3, 2, 2, 2, 2, 1, 1])[0].lower()
+        if is_similar2(name):
+            return name
+    # Guaranteed fallback: master family, o+0 pair, repeated frame
+    x = random.choice([c for c in _LETTERS if c.upper() not in _LOOKALIKE_FAMILIES[0]])
+    return f"oh0o{x}"
+
+
 def generate_distinctive() -> str:
-    # Hl0HI-style glyph similarity leads (owner's gold standard);
-    # underscore quads must carry a repeated LETTER, or a repeated
-    # digit that echoes a letter's shape.
-    kind = random.choices(
-        ["hl0hi", "til1", "lookalike", "quad_letters", "quad_digits", "quad_both", "plain"],
-        weights=[5, 5, 3, 2, 1, 2, 1],
-    )[0]
-    if kind == "hl0hi":
-        return generate_hl0hi()
-    if kind == "til1":
-        return generate_til1()
-    if kind == "lookalike":
-        return generate_lookalike()
-    if kind == "quad_letters":
-        l = random.choice(_LETTERS)
-        d1 = _sim_digit(l)
-        d2 = random.choice(_DIGITS)
-        return random.choice([f"{l}{l}_{d1}{d2}", f"{l}{l}{d1}_{d2}"])
-    if kind == "quad_digits":
-        l1, l2 = random.choice(_LETTERS), random.choice(_LETTERS)
-        d = _sim_digit(l1 + l2)
-        return random.choice([f"{l1}{l2}_{d}{d}", f"{l1}{l2}{d}_{d}"])
-    if kind == "quad_both":
-        l = random.choice(_LETTERS)
-        d = _sim_digit(l)
-        return random.choice([f"{l}{l}_{d}{d}", f"{l}{l}{d}_{d}"])
-    # plain 5-char distinctive: double letter or double digit, no separator;
-    # digits echo a letter's shape (similarity rule)
-    if random.random() < 0.5:
-        l = random.choice(_LETTERS)
-        rest = "".join(random.choice(_LETTERS) for _ in range(2)) + _sim_digit(l)
-        name = l + l + rest
-    else:
-        head = "".join(random.choice(_LETTERS) for _ in range(2))
-        d = _sim_digit(head)
-        name = head + d + d + random.choice(_LETTERS)
-    return name[:5]
+    # Signature styles lead: similar-with-at-most-two-differences
+    # (glyph pairs like o+0), Hl0HI-exact, and T_I_l1. Output always
+    # passes the distinctive tier bar.
+    for _ in range(30):
+        kind = random.choices(
+            ["similar2", "hl0hi", "til1", "lookalike", "quad_letters", "quad_both"],
+            weights=[5, 4, 4, 2, 1, 1],
+        )[0]
+        if kind == "similar2":
+            name = generate_similar2()
+        elif kind == "hl0hi":
+            name = generate_hl0hi()
+        elif kind == "til1":
+            name = generate_til1()
+        elif kind == "lookalike":
+            name = generate_lookalike()
+        elif kind == "quad_letters":
+            l = random.choice(_LETTERS)
+            d1 = _sim_digit(l)
+            d2 = random.choice(_DIGITS)
+            name = random.choice([f"{l}{l}_{d1}{d2}", f"{l}{l}{d1}_{d2}"])
+        else:  # quad_both
+            l = random.choice(_LETTERS)
+            d = _sim_digit(l)
+            name = random.choice([f"{l}{l}_{d}{d}", f"{l}{l}{d}_{d}"])
+        if is_distinctive_tier(name):
+            return name
+    return generate_similar2()
 
 
 def _patterned() -> str:
@@ -424,15 +500,64 @@ def _stylish() -> str:
     return "".join(chars)
 
 
+def is_rare_similar(name: str) -> bool:
+    """Rare signature style (owner's idea): 5 chars, no separator,
+    FOUR characters from one glyph-lookalike family and exactly ONE
+    outsider character breaking the pattern — similar everywhere
+    except one letter. Needs a family digit and a repeated family
+    letter."""
+    if "_" in name or len(name) != 5:
+        return False
+    core = name.upper()
+    for fam in _LOOKALIKE_FAMILIES:
+        fam_chars = [c for c in core if c in fam]
+        if len(fam_chars) != 4:
+            continue
+        fam_digits = [c for c in fam_chars if c.isdigit()]
+        fam_letters = [c for c in fam_chars if c.isalpha()]
+        if fam_digits and len(fam_letters) != len(set(fam_letters)):
+            return True
+    return False
+
+
+def generate_rare_similar() -> str:
+    """Rare signature names: one glyph family everywhere except a
+    single outsider character. Master family weighted highest."""
+    fams = [f for f in _LOOKALIKE_FAMILIES if any(c.isdigit() for c in f)]
+    fam = random.choices(fams, weights=[6] + [1] * (len(fams) - 1))[0]
+    letters = [c for c in fam if c.isalpha()]
+    digits = [c for c in fam if c.isdigit()]
+    a = random.choice(letters)
+    b = random.choice(letters)
+    d = random.choice(digits)
+    out_letters = [c for c in _LETTERS if c.upper() not in fam]
+    out_any = [c for c in (_LETTERS + _DIGITS) if c.upper() not in fam]
+    x = random.choice(out_any)
+    xl = random.choice(out_letters)
+    patterns = [
+        f"{a}{b}{d}{a}{x}",    # outsider at the end
+        f"{a}{b}{d}{x}{a}",    # outsider before the frame
+        f"{a}{x}{d}{a}{b}",    # outsider early
+        f"{a}{b}{x}{d}{a}",    # outsider middle
+        f"{a}{a}{d}{x}{b}",    # double head + outsider
+        f"{xl}{a}{b}{d}{a}",   # outsider letter leads
+    ]
+    return random.choices(patterns, weights=[3, 3, 2, 2, 2, 1])[0].lower()
+
+
 def generate_rare() -> str:
-    """No-separator 5-char candidates that ALWAYS show distinctiveness:
-    stylish (repeated letter + similar-shape digit), patterned,
-    meaningful words, famous names. No plain random names."""
+    """No-separator 5-char candidates that ALWAYS show distinctiveness.
+    The signature style leads: similar in every character except one
+    (is_rare_similar); then stylish, patterned, meaningful words,
+    famous names. No plain random names."""
     for _ in range(30):
         kind = random.choices(
-            ["stylish", "patterned", "word", "name"], weights=[4, 3, 3, 2]
+            ["similar", "stylish", "patterned", "word", "name"],
+            weights=[6, 2, 2, 2, 1],
         )[0]
-        if kind == "stylish":
+        if kind == "similar":
+            name = generate_rare_similar()
+        elif kind == "stylish":
             name = _stylish()
         elif kind == "patterned":
             name = _patterned()
@@ -442,7 +567,7 @@ def generate_rare() -> str:
             name = random.choice(FAMOUS_NAMES)
         if is_rare_worthy(name):
             return name
-    return _patterned()
+    return generate_rare_similar()
 
 
 def classify(name: str):
@@ -450,8 +575,12 @@ def classify(name: str):
     rule: 5 chars is the premium standard; a 6-char name counts as rare
     only when very distinctive, otherwise it is a regular (daily) name.
     A plain 5-char no-separator name with no distinctiveness belongs
-    nowhere (None) — every tier must show repetition/similarity."""
-    if is_distinctive(name):
+    nowhere (None) — every tier must show repetition/similarity.
+    The rare signature style (similar everywhere except one letter)
+    files as rare even though it is also distinctive."""
+    if is_rare_similar(name):
+        return "rare_pool"
+    if is_distinctive_tier(name):
         return "distinctive_pool"
     if "_" in name:
         return "pool"
@@ -809,9 +938,9 @@ def take_from(pool_key: str):
     Unverifiable entries stay in the pool; dead entries are dropped.
     Entries failing the tier's distinctiveness bar are dropped too."""
     bars = {
-        "distinctive_pool": is_distinctive,
+        "distinctive_pool": is_distinctive_tier,
         "rare_pool": is_rare_worthy,
-        "pool": lambda n: ("_" in n or len(n) >= 6) and not is_distinctive(n),
+        "pool": lambda n: ("_" in n or len(n) >= 6) and not is_distinctive_tier(n),
     }
     bar = bars.get(pool_key)
     tried = 0
@@ -872,8 +1001,8 @@ WELCOME = (
     "البوت ده بيصطاد يوزرات تليجرام فاضية وبيتأكد إنها فاضية فعلاً "
     "قبل ما يديهالك — مش بيبعت أي يوزر غير متاح.\n\n"
     "🎯 يوزر عادي: واحد كل يوم\n"
-    "💎 يوزر مميز (حرفين أو رقمين متكررين): واحد كل أسبوع\n"
-    "🔥 يوزر نادر (5 حروف بدون فواصل: تكرار وتشابه وكلمات حلوة): واحد كل شهر\n\n"
+    "💎 يوزر مميز (حروف متشابهة ورقم شبه حرفها، اختلاف في حرفين بالكتير): واحد كل أسبوع\n"
+    "🔥 يوزر نادر (5 حروف متشابهة كلها إلا حرف واحد): واحد كل شهر\n\n"
     "واليوزر اللي بيطلع من البوت مش بيطلع تاني أبداً.\n"
     "اختار من تحت 👇"
 )
@@ -1036,17 +1165,24 @@ def do_check(chat_id, raw_name):
             "تليجرام بيطلب 5 حروف على الأقل، والرباعي بيتباع بس في مزادات Fragment بعملة TON."
         )
     elif status == "FREE" and telegram_free(name):
-        if is_distinctive(name):
+        tier = classify(name)
+        if tier in ("distinctive_pool", "rare_pool"):
             with _state_lock:
                 if not _in_any_pool(name):
-                    state["distinctive_pool"].append(
+                    state[tier].append(
                         {"name": name, "found_at": int(time.time())}
                     )
                 save_state()
-            text = (
-                f"@{name} من فئة المميزة (حرف أو رقم متكرر). "
-                "المميزة بتتوزع من زرار 💎 مرة كل أسبوع، فمش هقدر أأكدلك حالته من الفحص."
-            )
+            if tier == "rare_pool":
+                text = (
+                    f"@{name} من فئة النادرة (متشابه في كل حروفه إلا حرف واحد). "
+                    "النادرة بتتوزع من زرار 🔥 مرة كل شهر، فمش هقدر أأكدلك حالته من الفحص."
+                )
+            else:
+                text = (
+                    f"@{name} من فئة المميزة (حروف متشابهة ورقم شبه حرفها). "
+                    "المميزة بتتوزع من زرار 💎 مرة كل أسبوع، فمش هقدر أأكدلك حالته من الفحص."
+                )
         else:
             with _state_lock:
                 state["handed"].append(name)  # announced as free: never repeat
