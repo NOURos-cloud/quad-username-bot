@@ -100,7 +100,38 @@ FAMOUS_NAMES = [
 
 
 def generate_quad() -> str:
+    """Daily-tier quads. Owner's rule: similarity everywhere — digits that
+    echo a letter's shape, digit sequences, keyboard-adjacent letters.
+    5 chars normally; a 6-char regular quad sometimes."""
     l1, l2 = random.choice(_LETTERS), random.choice(_LETTERS)
+    style = random.choices(
+        ["similar_digit", "digit_seq", "adjacent", "plain", "six"],
+        weights=[3, 2, 2, 2, 1],
+    )[0]
+    if style == "similar_digit":
+        d1 = _sim_digit(l1 + l2)
+        d2 = _sim_digit(l1 + l2)
+        if d1 == d2:  # keep it daily-tier (no repeated digit)
+            d2 = random.choice([d for d in _DIGITS if d != d1])
+        return random.choice([f"{l1}{l2}_{d1}{d2}", f"{l1}{l2}{d1}_{d2}"])
+    if style == "digit_seq":
+        start = random.randint(0, 8)
+        pair = _DIGITS[start : start + 2]
+        if random.random() < 0.5:
+            pair = pair[::-1]
+        return random.choice([f"{l1}{l2}_{pair}", f"{l1}{l2}{pair[0]}_{pair[1]}"])
+    if style == "adjacent":
+        rows = ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
+        row = random.choice(rows)
+        i = random.randint(0, len(row) - 2)
+        l1, l2 = row[i], row[i + 1]
+        d1, d2 = random.choice(_DIGITS), random.choice(_DIGITS)
+        return random.choice([f"{l1}{l2}_{d1}{d2}", f"{l1}{l2}{d1}_{d2}"])
+    if style == "six":
+        l3 = random.choice(_LETTERS)
+        d1 = _sim_digit(l1 + l2 + l3)
+        d2 = random.choice(_DIGITS)
+        return random.choice([f"{l1}{l2}{l3}_{d1}{d2}", f"{l1}{l2}_{d1}{d2}{l3}"])
     d1, d2 = random.choice(_DIGITS), random.choice(_DIGITS)
     return random.choice([f"{l1}{l2}_{d1}{d2}", f"{l1}{l2}{d1}_{d2}"])
 
@@ -111,6 +142,19 @@ def _letters_of(name):
 
 def _digits_of(name):
     return [c for c in name if c.isdigit()]
+
+
+# Digits that visually echo a letter (owner's similarity rule).
+_SIM_DIGIT = {
+    "o": "0", "q": "0", "l": "1", "i": "1", "z": "2", "e": "3",
+    "a": "4", "s": "5", "g": "6", "t": "7", "b": "8",
+}
+
+
+def _sim_digit(letters: str) -> str:
+    """A digit that looks like one of the given letters, when possible."""
+    options = [_SIM_DIGIT[c] for c in letters.lower() if c in _SIM_DIGIT]
+    return random.choice(options) if options else random.choice(_DIGITS)
 
 
 # Glyph-lookalike families (Hl0HI style): characters that visually resemble
@@ -164,10 +208,11 @@ def generate_hl0hi() -> str:
         f"{a}{b}{d}{a}{b}",       # frame + echo
         f"{a}{a}{d}{b}{c}",       # double head
         f"{a}{b}{d}{c}{a}",       # frame, digit middle
-        f"{a}{b}{d}{a}{c}{b}",    # 6-char frame
+        f"{a}{b}{d}{a}{c}{b}",    # 6-char frame (very distinctive only)
         f"{a}{b}{d2}{d}{a}{c}",   # 6-char, two family digits
     ]
-    return random.choice(patterns).lower()
+    # Owner's rule: 5 chars is the standard; 6 only when very distinctive.
+    return random.choices(patterns, weights=[3, 3, 3, 2, 3, 1, 1])[0].lower()
 
 
 def is_lookalike(name: str) -> bool:
@@ -200,7 +245,7 @@ def generate_lookalike() -> str:
         f"{a}{b}{b}{d}{a}",          # inner double
         f"{a}{d}{b}{b}{a}{d2}",      # 6-char mirror-ish
     ]
-    name = random.choice(patterns)
+    name = random.choices(patterns, weights=[3, 3, 2, 2, 1, 2, 1])[0]
     return name.lower()
 
 
@@ -235,15 +280,16 @@ def generate_distinctive() -> str:
         l = random.choice(_LETTERS)
         d = random.choice(_DIGITS)
         return random.choice([f"{l}{l}_{d}{d}", f"{l}{l}{d}_{d}"])
-    # plain 5-char distinctive: double letter or double digit, no separator
+    # plain 5-char distinctive: double letter or double digit, no separator;
+    # digits echo a letter's shape (similarity rule)
     if random.random() < 0.5:
         l = random.choice(_LETTERS)
-        rest = "".join(random.choice(_LETTERS + _DIGITS) for _ in range(3))
+        rest = "".join(random.choice(_LETTERS) for _ in range(2)) + _sim_digit(l)
         name = l + l + rest
     else:
-        d = random.choice(_DIGITS)
         head = "".join(random.choice(_LETTERS) for _ in range(2))
-        name = head + d + d + random.choice(_LETTERS + _DIGITS)
+        d = _sim_digit(head)
+        name = head + d + d + random.choice(_LETTERS)
     return name[:5]
 
 
@@ -269,26 +315,29 @@ def _patterned() -> str:
 
 
 def _stylish() -> str:
-    """ix3raY-style: 5-6 chars, letters dominant, 1-2 digits embedded,
-    pronounceable-ish (at least one vowel among the letters)."""
+    """ix3raY-style: 5 chars standard (6 only occasionally), letters
+    dominant, 1-2 digits embedded that echo a letter's shape, a letter
+    echoed for repetition, pronounceable-ish (at least one vowel)."""
     vowels = "aeiou"
     consonants = "bcdfghjklmnpqrstvwxz"
-    templates = [
-        "LLDLLL", "LLDLLL", "LDLLLL", "LLLDLL", "LLDLL", "LDLLL", "LLLDL",
-        "LLDLLD", "LLDLDL", "LDLLDL",
-    ]
-    template = random.choice(templates)
-    chars = []
+    templates = ["LLDLL", "LDLLL", "LLLDL", "LLDLLL", "LDLLLL", "LLLDLL"]
+    template = random.choices(templates, weights=[3, 3, 3, 1, 1, 1])[0]
+    letters = [random.choice(consonants + vowels) for _ in template if _ == "L"]
+    # repetition: echo one letter into another letter slot
+    if len(letters) >= 3 and random.random() < 0.6:
+        src = random.randrange(len(letters))
+        dst = random.choice([i for i in range(len(letters)) if i != src])
+        letters[dst] = letters[src]
+    if not any(v in letters for v in vowels):
+        letters[random.randrange(len(letters))] = random.choice(vowels)
+    chars, li = [], 0
     for c in template:
         if c == "L":
-            chars.append(random.choice(consonants + vowels))
+            chars.append(letters[li])
+            li += 1
         else:
-            chars.append(random.choice(_DIGITS))
-    name = "".join(chars)
-    if not any(v in name for v in vowels):
-        pos = random.choice([i for i, c in enumerate(template) if c == "L"])
-        name = name[:pos] + random.choice(vowels) + name[pos + 1 :]
-    return name
+            chars.append(_sim_digit("".join(letters)))
+    return "".join(chars)
 
 
 def generate_rare() -> str:
@@ -306,17 +355,26 @@ def generate_rare() -> str:
     if kind == "name":
         return random.choice(FAMOUS_NAMES)
     template = random.choice(["LLLDD", "LLDDD", "LLLLD", "LLDLD", "LDLDD"])
-    return "".join(
-        random.choice(_LETTERS) if c == "L" else random.choice(_DIGITS)
-        for c in template
-    )
+    letters = [random.choice(_LETTERS) for c in template if c == "L"]
+    chars, li = [], 0
+    for c in template:
+        if c == "L":
+            chars.append(letters[li])
+            li += 1
+        else:
+            chars.append(_sim_digit("".join(letters)))
+    return "".join(chars)
 
 
 def classify(name: str) -> str:
-    """Which pool a verified-free username belongs to."""
+    """Which pool a verified-free username belongs to. Owner's length
+    rule: 5 chars is the premium standard; a 6-char name counts as rare
+    only when very distinctive, otherwise it is a regular (daily) name."""
     if is_distinctive(name):
         return "distinctive_pool"
     if "_" in name:
+        return "pool"
+    if len(name) >= 6:
         return "pool"
     return "rare_pool"
 
