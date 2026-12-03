@@ -1062,12 +1062,47 @@ def _mt_start():
             if session_str:
                 # User session (نور's secondary account, 2026-12-03):
                 # read-only account.checkUsername only, paced calls.
-                client = TelegramClient(
-                    StringSession(session_str), int(api_id), api_hash, loop=loop
-                )
-                loop.run_until_complete(client.connect())
-                if not loop.run_until_complete(client.is_user_authorized()):
-                    raise RuntimeError("TG_SESSION not authorized")
+                # connect() can hang from some egress routes: bound it
+                # with a timeout and retry, alternating transports.
+                from telethon.network import ConnectionTcpObfuscated
+
+                client = None
+                last_exc = None
+                for attempt in range(1, 21):
+                    try:
+                        conn = ConnectionTcpObfuscated if attempt % 2 == 0 else None
+                        kwargs = dict(
+                            loop=loop,
+                            connection_retries=2,
+                            retry_delay=2,
+                            timeout=15,
+                            request_retries=2,
+                        )
+                        if conn is not None:
+                            kwargs["connection"] = conn
+                        client = TelegramClient(
+                            StringSession(session_str), int(api_id), api_hash, **kwargs
+                        )
+                        loop.run_until_complete(
+                            asyncio.wait_for(client.connect(), timeout=25)
+                        )
+                        if not loop.run_until_complete(
+                            asyncio.wait_for(client.is_user_authorized(), timeout=15)
+                        ):
+                            raise RuntimeError("TG_SESSION not authorized")
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        _mt_last_error = f"attempt {attempt}: {type(exc).__name__}: {exc}"
+                        print(f"[mtproto] {_mt_last_error}", flush=True)
+                        try:
+                            loop.run_until_complete(client.disconnect())
+                        except Exception:
+                            pass
+                        client = None
+                        time.sleep(20)
+                if client is None:
+                    raise RuntimeError(f"connect failed after retries: {last_exc}")
                 mode = "user"
             else:
                 client = TelegramClient(
