@@ -1065,8 +1065,8 @@ def _mt_start():
                 client = TelegramClient(
                     StringSession(session_str), int(api_id), api_hash, loop=loop
                 )
-                client.connect()
-                if not client.is_user_authorized():
+                loop.run_until_complete(client.connect())
+                if not loop.run_until_complete(client.is_user_authorized()):
                     raise RuntimeError("TG_SESSION not authorized")
                 mode = "user"
             else:
