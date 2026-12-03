@@ -1521,11 +1521,19 @@ def cb_rare(call):
     do_tier(call.message.chat.id, call.from_user.id, "monthly")
 
 
+MAX_REPLACES = 3
+REPLACE_GAP = 300  # seconds between replacements
+
+
 @bot.callback_query_handler(func=lambda c: c.data.startswith("replace:"))
 def cb_replace(call):
     # The handed username was blocked by Telegram at set time (released-
     # username cooldown). Swap it for a fresh verified one; the slot moves
     # to the replacement and the bad name is never offered again.
+    # Anti-abuse (the bot cannot see the user's screen): at most
+    # MAX_REPLACES swaps per slot, REPLACE_GAP seconds apart, and a swap
+    # is refused when the old name has since been claimed (someone —
+    # most likely the user — actually set it).
     if _gate_blocks_call(call):
         return
     tier_key = call.data.split(":", 1)[1]
@@ -1535,13 +1543,38 @@ def cb_replace(call):
     tier = TIERS[tier_key]
     user_id = call.from_user.id
     chat_id = call.message.chat.id
+    is_admin = user_id == ADMIN_CHAT_ID
     with _state_lock:
         record = state["users"].get(str(user_id), {}).get(tier_key)
     if not record:
         bot.answer_callback_query(call.id, "مفيش يوزر مستلم أبدّله.", show_alert=True)
         return
-    bot.answer_callback_query(call.id)
     old_name = record["name"]
+    if not is_admin:
+        if record.get("replaces", 0) >= MAX_REPLACES:
+            bot.answer_callback_query(
+                call.id,
+                f"استخدمت التبديل {MAX_REPLACES} مرات في الحصة دي. "
+                f"يوزرك الحالي @{old_name}، والجديد {tier['next']}.",
+                show_alert=True,
+            )
+            return
+        last = record.get("last_replace_at", 0)
+        if time.time() - last < REPLACE_GAP:
+            bot.answer_callback_query(
+                call.id,
+                "استنى شوية بين كل تبديل والتاني (5 دقايق).",
+                show_alert=True,
+            )
+            return
+        if verify_claimable(old_name) is False:
+            bot.answer_callback_query(
+                call.id,
+                f"@{old_name} اتركّب فعلاً وبقى مأخوذ، فمش هبدّله.",
+                show_alert=True,
+            )
+            return
+    bot.answer_callback_query(call.id)
     with _state_lock:
         seen_add(old_name)  # never hunt/file this name again
         for key in ("pool", "distinctive_pool", "rare_pool"):
@@ -1569,6 +1602,8 @@ def cb_replace(call):
             state["users"].setdefault(str(user_id), {})[tier_key] = {
                 "at": time.time(),
                 "name": name,
+                "replaces": record.get("replaces", 0) + 1,
+                "last_replace_at": time.time(),
             }
             save_state()
         text = (
