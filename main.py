@@ -789,7 +789,16 @@ def is_certain(name: str) -> bool:
 def generate_certain() -> str:
     """Distinctive names built to be near-certainly never owned."""
     roll = random.random()
-    if roll < 0.45:
+    if roll < 0.35:
+        # Alternating pair XdXdS with two non-glyph letters — the
+        # shape proven live settable (v0v0m, 2026-12-03); twin-pair
+        # alternations with glyph letters (a4a4d) were all owned.
+        nonglyph = "cdfjkmpruvwxy"
+        x = random.choice(nonglyph)
+        s = random.choice([c for c in nonglyph if c != x])
+        d = random.choice("0123456789")
+        return f"{x}{d}{x}{d}{s}"
+    if roll < 0.65:
         # rare pairs anchored on non-glyph letters
         for _ in range(30):
             name = generate_rare_pairs()
