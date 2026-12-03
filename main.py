@@ -1033,6 +1033,7 @@ _MT_CACHE_TTL = 3600
 
 
 _mt_last_error = None
+_mt_last_call = 0.0
 
 
 def _mt_start():
@@ -1041,6 +1042,8 @@ def _mt_start():
     api_hash = os.environ.get("TG_API_HASH", "").strip()
     if not api_id or not api_hash:
         return False
+
+    session_str = os.environ.get("TG_SESSION", "").strip()
 
     def _run():
         global _mt_client, _mt_loop, _mt_last_error
@@ -1052,11 +1055,25 @@ def _mt_start():
 
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
-            client = TelegramClient(StringSession(), int(api_id), api_hash, loop=loop)
-            client.start(bot_token=BOT_TOKEN)
+            if session_str:
+                # User session (نور's secondary account, 2026-12-03):
+                # read-only account.checkUsername only, paced calls.
+                client = TelegramClient(
+                    StringSession(session_str), int(api_id), api_hash, loop=loop
+                )
+                client.connect()
+                if not client.is_user_authorized():
+                    raise RuntimeError("TG_SESSION not authorized")
+                mode = "user"
+            else:
+                client = TelegramClient(
+                    StringSession(), int(api_id), api_hash, loop=loop
+                )
+                client.start(bot_token=BOT_TOKEN)
+                mode = "bot"
             _mt_client = client
             _mt_loop = loop
-            print("[mtproto] internal username check active", flush=True)
+            print(f"[mtproto] internal username check active ({mode})", flush=True)
             loop.run_forever()
         except Exception as exc:
             _mt_last_error = f"{type(exc).__name__}: {exc}"
@@ -1096,6 +1113,21 @@ def mtproto_available(name: str):
         from telethon.tl.functions.bots import CheckUsernameRequest
 
         async def _check():
+            # Conservative pacing protects the user session: at most
+            # one internal check every 2 seconds, FloodWait = back off.
+            global _mt_last_call
+            wait = 2.0 - (time.time() - _mt_last_call)
+            if wait > 0:
+                await asyncio.sleep(wait)
+            _mt_last_call = time.time()
+            if os.environ.get("TG_SESSION", "").strip():
+                from telethon.tl.functions.account import (
+                    CheckUsernameRequest as AccountCheckUsernameRequest,
+                )
+
+                return await _mt_client(
+                    AccountCheckUsernameRequest(username=name)
+                )
             try:
                 return await _mt_client(CheckUsernameRequest(username=name))
             except Exception as exc:
