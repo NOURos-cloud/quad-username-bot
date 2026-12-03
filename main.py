@@ -981,7 +981,7 @@ def _mt_start():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             client = TelegramClient(StringSession(), int(api_id), api_hash, loop=loop)
-            loop.run_until_complete(client.start(bot_token=BOT_TOKEN))
+            client.start(bot_token=BOT_TOKEN)
             _mt_client = client
             _mt_loop = loop
             print("[mtproto] internal username check active", flush=True)
@@ -1021,13 +1021,10 @@ def mtproto_available(name: str):
             UsernameOccupiedError,
             UsernamePurchaseAvailableError,
         )
-        from telethon.tl.functions.bots import CheckBotUsernameRequest
-        from telethon.tl.types import InputUserSelf
+        from telethon.tl.functions.bots import CheckUsernameRequest
 
         async def _check():
-            return await _mt_client(
-                CheckBotUsernameRequest(bot=InputUserSelf(), username=name)
-            )
+            return await _mt_client(CheckUsernameRequest(username=name))
 
         fut = asyncio.run_coroutine_threadsafe(_check(), _mt_loop)
         result = bool(fut.result(timeout=20))
