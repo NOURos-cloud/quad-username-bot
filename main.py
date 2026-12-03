@@ -56,6 +56,11 @@ if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required")
 ADMIN_CHAT_ID = int(os.environ.get("ADMIN_CHAT_ID", "8563853602"))
 PORT = int(os.environ.get("PORT", "8000"))
+# Force-join gate: users must subscribe to this channel before using the bot.
+CHANNEL_USERNAME = os.environ.get("CHANNEL_USERNAME", "oh0on")
+_GATE_CACHE_TTL = 120  # seconds
+_gate_cache = {}  # user_id -> (allowed, checked_at)
+_gate_broken = False  # True when membership cannot be checked (bot not channel admin yet)
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 
 POOL_TARGET = 20
@@ -1234,49 +1239,178 @@ def _finish_check(chat_id, progress, text):
         bot.send_message(chat_id, text, reply_markup=result_keyboard())
 
 
+# ---------------------------------------------------------------------------
+# Force-join gate: users must subscribe to the channel before using the bot.
+# Membership is checked live via getChatMember (the bot must be an admin in
+# the channel). A chat_member update unlocks the user the moment they join,
+# and every action re-checks (120s cache), so leaving the channel re-gates.
+# If membership cannot be checked yet (bot not channel admin), the gate
+# fails open so the bot never bricks; /selftest reports the state.
+# ---------------------------------------------------------------------------
+def _channel_member(user_id):
+    global _gate_broken
+    now = time.time()
+    cached = _gate_cache.get(user_id)
+    if cached and now - cached[1] < _GATE_CACHE_TTL:
+        return cached[0]
+    try:
+        member = bot.get_chat_member(f"@{CHANNEL_USERNAME}", user_id)
+        status = member.status
+        allowed = status in ("member", "administrator", "creator") or (
+            status == "restricted" and bool(getattr(member, "is_member", False))
+        )
+        _gate_broken = False
+    except Exception:
+        _gate_broken = True
+        return True  # fail open until the bot is a channel admin
+    _gate_cache[user_id] = (allowed, now)
+    return allowed
+
+
+def _gate_allowed(user_id):
+    if user_id is None:
+        return True
+    if user_id == ADMIN_CHAT_ID:
+        return True
+    return _channel_member(user_id)
+
+
+def _gate_keyboard():
+    kb = InlineKeyboardMarkup()
+    kb.add(
+        InlineKeyboardButton(
+            "📢 اشترك في القناة", url=f"https://t.me/{CHANNEL_USERNAME}"
+        )
+    )
+    kb.add(
+        InlineKeyboardButton(
+            "✅ اشتركت، فعّل البوت", callback_data="gate_verify"
+        )
+    )
+    return kb
+
+
+def _send_gate(chat_id):
+    bot.send_message(
+        chat_id,
+        "اعذراً عزيزي ⚠️\n"
+        "عليك الاشتراك بقناة البوت لتتمكن من استخدامه 🔰\n\n"
+        f"- https://t.me/{CHANNEL_USERNAME}\n\n"
+        "‼️ اشترك ثم ارسل /start",
+        reply_markup=_gate_keyboard(),
+    )
+
+
+def _gate_blocks(message):
+    """True when the sender must subscribe first (gate message already sent)."""
+    user = getattr(message, "from_user", None)
+    if _gate_allowed(user.id if user else None):
+        return False
+    _send_gate(message.chat.id)
+    return True
+
+
+def _gate_blocks_call(call):
+    """Callback variant of _gate_blocks."""
+    if _gate_allowed(call.from_user.id):
+        return False
+    bot.answer_callback_query(call.id)
+    _send_gate(call.message.chat.id)
+    return True
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "gate_verify")
+def _on_gate_verify(call):
+    _gate_cache.pop(call.from_user.id, None)
+    if _gate_allowed(call.from_user.id):
+        bot.answer_callback_query(call.id, "تم التفعيل ✅")
+        bot.send_message(call.message.chat.id, WELCOME, reply_markup=main_keyboard())
+    else:
+        bot.answer_callback_query(
+            call.id, "لسه مش مشترك في القناة. اشترك الأول ودوس تاني.", show_alert=True
+        )
+
+
+@bot.chat_member_handler()
+def _on_chat_member(update):
+    # Instant unlock: fires the moment a user joins/leaves the channel
+    # (requires the bot to be a channel admin + chat_member updates).
+    try:
+        chat = update.chat
+        if (chat.username or "").lower() != CHANNEL_USERNAME.lower():
+            return
+        user_id = update.new_chat_member.user.id
+        status = update.new_chat_member.status
+        _gate_cache.pop(user_id, None)
+        if status in ("member", "administrator", "creator"):
+            bot.send_message(
+                user_id,
+                "أهلاً بيك! اشتراكك في القناة اتفعّل ✅\n\n" + WELCOME,
+                reply_markup=main_keyboard(),
+            )
+    except Exception:
+        pass
+
+
 @bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
+    if _gate_blocks(message):
+        return
     bot.send_message(message.chat.id, WELCOME, reply_markup=main_keyboard())
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "find")
 def cb_find(call):
+    if _gate_blocks_call(call):
+        return
     bot.answer_callback_query(call.id)
     do_tier(call.message.chat.id, call.from_user.id, "daily")
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "distinctive")
 def cb_distinctive(call):
+    if _gate_blocks_call(call):
+        return
     bot.answer_callback_query(call.id)
     do_tier(call.message.chat.id, call.from_user.id, "weekly")
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "rare")
 def cb_rare(call):
+    if _gate_blocks_call(call):
+        return
     bot.answer_callback_query(call.id)
     do_tier(call.message.chat.id, call.from_user.id, "monthly")
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "how")
 def cb_how(call):
+    if _gate_blocks_call(call):
+        return
     bot.answer_callback_query(call.id)
     bot.send_message(call.message.chat.id, HOW_TO)
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "check")
 def cb_check(call):
+    if _gate_blocks_call(call):
+        return
     bot.answer_callback_query(call.id)
     msg = bot.send_message(call.message.chat.id, "ابعتلي اليوزر اللي عايز تفحصه 👇")
     bot.register_next_step_handler(msg, _check_step)
 
 
 def _check_step(message):
+    if _gate_blocks(message):
+        return
     if message.text:
         do_check(message.chat.id, message.text)
 
 
 @bot.message_handler(func=lambda m: m.text and m.text.strip().startswith("@"))
 def check_direct(message):
+    if _gate_blocks(message):
+        return
     do_check(message.chat.id, message.text)
 
 
@@ -1306,6 +1440,7 @@ def send_stats(message):
         f"يوزرات اتلاقت: {state['stats']['found']}\n"
         f"يوزرات اتسلمت: {state['stats']['handed']}\n"
         f"الصياد: {'شغال' if hunter_running else 'واقف'}\n"
+        f"بوابة القناة @{CHANNEL_USERNAME}: {'شغالة' if not _gate_broken else 'البوت مش أدمن في القناة'}\n"
         f"شغال من: {up // 3600} ساعة و{(up % 3600) // 60} دقيقة",
     )
 
@@ -1363,6 +1498,13 @@ def selftest():
         fragment_ok = status is not None
     except Exception as exc:
         return {"ok": False, "fragment_ok": False, "error": type(exc).__name__}, 200
+    try:
+        member = bot.get_chat_member(f"@{CHANNEL_USERNAME}", ADMIN_CHAT_ID)
+        channel_ok = member.status in ("member", "administrator", "creator")
+        channel_status = member.status
+    except Exception:
+        channel_ok = False
+        channel_status = None
     return {
         "ok": fragment_ok,
         "fragment_ok": fragment_ok,
@@ -1372,6 +1514,10 @@ def selftest():
         "rare_pool": len(state["rare_pool"]),
         "checks": fragment.checks,
         "curl_cffi": HAVE_CFFI,
+        "channel": CHANNEL_USERNAME,
+        "channel_ok": channel_ok,
+        "channel_status": channel_status,
+        "gate_broken": _gate_broken,
     }, 200
 
 
@@ -1384,4 +1530,6 @@ if __name__ == "__main__":
     threading.Thread(target=hunter_loop, daemon=True).start()
     threading.Thread(target=_run_flask, daemon=True).start()
     print("[bot] polling started", flush=True)
-    bot.infinity_polling(skip_pending=True)
+    bot.infinity_polling(
+        skip_pending=True, allowed_updates=telebot.util.update_types
+    )
