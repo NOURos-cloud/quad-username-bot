@@ -325,21 +325,17 @@ def _is_keyboard_walk(name: str) -> bool:
 
 
 def is_rare_worthy(name: str) -> bool:
-    """Rare tier bar (owner's rule: EVERY username must show
-    distinctiveness — repetition and letter/digit similarity).
-    A rare name is a 5-char name that is signature-similar
-    (similar everywhere except one character, underscore allowed
-    as that one difference), distinctive, patterned
-    (sequence/palindrome/keyboard walk), or a meaningful
-    word / famous name (optionally with a similar-shape digit)."""
+    """Rare tier bar (owner's definition, 2026-12-03): a rare name is
+    FIVE chars made of TWO similar pairs plus ONE different character
+    (ii440 = ii + 44 + 0; an underscore may be the different char).
+    Meaningful words / famous names and clean patterns (palindrome,
+    sequence, keyboard walk) also count as rare."""
     if len(name) != 5:
         return False
-    if is_rare_similar(name):
+    if is_rare_pairs(name):
         return True
     if "_" in name:
         return False
-    if is_distinctive(name):
-        return True
     if name == name[::-1] or _has_sequence(name) or _is_keyboard_walk(name):
         return True
     base = name.rstrip("0123456789")
@@ -549,6 +545,100 @@ def is_rare_similar(name: str) -> bool:
     return False
 
 
+# Owner's rare definition (2026-12-03): a rare username is FIVE chars
+# made of TWO similar pairs plus ONE different character — e.g. ii440
+# (ii + 44 + 0), ll400 (ll + 00 + 4). A pair is two identical chars or
+# two glyph lookalikes (i+1, o+0, a+4, ...). An underscore may be the
+# single different character (aa_4a).
+_PAIR_GROUPS = [
+    {"i", "l", "t", "1", "7"},
+    {"o", "q", "0"},
+    {"a", "4"},
+    {"e", "3"},
+    {"s", "5"},
+    {"g", "6", "9"},
+    {"b", "8"},
+    {"z", "2"},
+    {"h"},
+]
+
+
+def _pair_group(ch: str):
+    for g in _PAIR_GROUPS:
+        if ch in g:
+            return g
+    return {ch}
+
+
+def _pair_similar(a: str, b: str) -> bool:
+    return a == b or b in _pair_group(a)
+
+
+def _two_pairs(chars) -> bool:
+    """True when 4 chars split into two similar pairs (any pairing)."""
+    a, b, c, d = chars
+    return (
+        (_pair_similar(a, b) and _pair_similar(c, d))
+        or (_pair_similar(a, c) and _pair_similar(b, d))
+        or (_pair_similar(a, d) and _pair_similar(b, c))
+    )
+
+
+def is_rare_pairs(name: str) -> bool:
+    """Owner's rare pattern: two similar pairs + one different char.
+    The different char must not be similar to any pair char."""
+    if len(name) != 5:
+        return False
+    name = name.lower()
+    if "_" in name:
+        if name.count("_") != 1 or name.startswith("_") or name.endswith("_"):
+            return False
+        return _two_pairs(list(name.replace("_", "")))
+    for s in range(5):
+        single = name[s]
+        rest = [name[i] for i in range(5) if i != s]
+        if any(_pair_similar(single, c) for c in rest):
+            continue
+        if _two_pairs(rest):
+            return True
+    return False
+
+
+def generate_rare_pairs() -> str:
+    """Rare names in the owner's pattern: pair + pair + one different
+    char (ii440 style). Pairs are identical or glyph-twin mixes."""
+    for _ in range(60):
+        g1 = random.choice(_PAIR_GROUPS)
+        if random.random() < 0.3:
+            g2 = g1
+        else:
+            g2 = random.choice([g for g in _PAIR_GROUPS if g is not g1])
+        others = [g for g in _PAIR_GROUPS if g is not g1 and g is not g2]
+        g3 = random.choice(others)
+        a1 = random.choice(sorted(g1))
+        a2 = a1 if random.random() < 0.6 else random.choice(sorted(g1))
+        b1 = random.choice(sorted(g2))
+        b2 = b1 if random.random() < 0.6 else random.choice(sorted(g2))
+        if random.random() < 0.25:
+            z = "_"
+        else:
+            z = random.choice(sorted(g3))
+        patterns = [
+            [a1, a2, b1, b2, z],
+            [a1, a2, z, b1, b2],
+            [z, a1, a2, b1, b2],
+            [a1, b1, a2, b2, z],
+            [a1, b1, z, a2, b2],
+            [z, a1, b1, a2, b2],
+        ]
+        name = "".join(random.choices(patterns, weights=[3, 2, 2, 1, 1, 1])[0])
+        if name[0].isdigit() or name.startswith("_") or name.endswith("_"):
+            continue
+        if is_rare_pairs(name) and claimable_format(name):
+            return name
+    return "ii440"
+
+
 def generate_rare_similar() -> str:
     """Rare signature names: one glyph family everywhere except a
     single outsider character. Master family weighted highest."""
@@ -579,19 +669,16 @@ def generate_rare_similar() -> str:
 
 
 def generate_rare() -> str:
-    """No-separator 5-char candidates that ALWAYS show distinctiveness.
-    The signature style leads: similar in every character except one
-    (is_rare_similar); then stylish, patterned, meaningful words,
-    famous names. No plain random names."""
+    """Rare candidates in the owner's pattern: two similar pairs plus
+    one different character (ii440 style). Meaningful words and famous
+    names stay in the mix. No plain random names."""
     for _ in range(30):
         kind = random.choices(
-            ["similar", "stylish", "patterned", "word", "name"],
-            weights=[6, 2, 2, 2, 1],
+            ["pairs", "word", "name", "patterned"],
+            weights=[8, 1, 1, 1],
         )[0]
-        if kind == "similar":
-            name = generate_rare_similar()
-        elif kind == "stylish":
-            name = _stylish()
+        if kind == "pairs":
+            name = generate_rare_pairs()
         elif kind == "patterned":
             name = _patterned()
         elif kind == "word":
@@ -600,7 +687,7 @@ def generate_rare() -> str:
             name = random.choice(FAMOUS_NAMES)
         if is_rare_worthy(name):
             return name
-    return generate_rare_similar()
+    return generate_rare_pairs()
 
 
 def classify(name: str):
@@ -609,9 +696,9 @@ def classify(name: str):
     only when very distinctive, otherwise it is a regular (daily) name.
     A plain 5-char no-separator name with no distinctiveness belongs
     nowhere (None) — every tier must show repetition/similarity.
-    The rare signature style (similar everywhere except one letter)
+    The rare pattern (two similar pairs + one different character)
     files as rare even though it is also distinctive."""
-    if is_rare_similar(name):
+    if is_rare_pairs(name):
         return "rare_pool"
     if is_distinctive_tier(name):
         return "distinctive_pool"
@@ -1035,7 +1122,7 @@ WELCOME = (
     "قبل ما يديهالك — مش بيبعت أي يوزر غير متاح.\n\n"
     "🎯 يوزر عادي: واحد كل يوم\n"
     "💎 يوزر مميز (حروف متشابهة ورقم شبه حرفها، اختلاف في حرفين بالكتير): واحد كل أسبوع\n"
-    "🔥 يوزر نادر (5 حروف متشابهة كلها إلا حرف واحد، وممكن فاصلة _): واحد كل شهر\n\n"
+    "🔥 يوزر نادر (5 حروف: زوجين متشابهين وحرف واحد مختلف — زي ii440): واحد كل شهر\n\n"
     "واليوزر اللي بيطلع من البوت مش بيطلع تاني أبداً.\n"
     "اختار من تحت 👇"
 )
