@@ -113,7 +113,7 @@ def generate_quad() -> str:
     l1, l2 = random.choice(_LETTERS), random.choice(_LETTERS)
     style = random.choices(
         ["similar_digit", "digit_seq", "adjacent", "plain", "six"],
-        weights=[3, 2, 2, 2, 1],
+        weights=[3, 2, 2, 1, 1],
     )[0]
     if style == "similar_digit":
         d1 = _sim_digit(l1 + l2)
@@ -619,7 +619,7 @@ def generate_rare_pairs() -> str:
         a2 = a1 if random.random() < 0.6 else random.choice(sorted(g1))
         b1 = random.choice(sorted(g2))
         b2 = b1 if random.random() < 0.6 else random.choice(sorted(g2))
-        if random.random() < 0.25:
+        if random.random() < 0.4:
             z = "_"
         else:
             z = random.choice(sorted(g3))
@@ -1069,7 +1069,14 @@ def take_from(pool_key: str):
             pool = state[pool_key]
             if not pool or tried >= len(pool):
                 return None
-            entry = pool.pop(0)
+            # Underscore names first: Telegram holds previously-owned
+            # usernames in a cooldown that Fragment/t.me cannot see, and
+            # underscore names were rarely owned before (the SY_T4
+            # tool's names always set fine for exactly this reason).
+            idx = next(
+                (i for i, e in enumerate(pool) if "_" in e["name"]), 0
+            )
+            entry = pool.pop(idx)
             save_state()
         if bar is not None and not bar(entry["name"]):
             print(f"[handout] dropped weak @{entry['name']} from {pool_key}", flush=True)
