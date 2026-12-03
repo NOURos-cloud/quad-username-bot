@@ -1024,7 +1024,22 @@ def mtproto_available(name: str):
         from telethon.tl.functions.bots import CheckUsernameRequest
 
         async def _check():
-            return await _mt_client(CheckUsernameRequest(username=name))
+            try:
+                return await _mt_client(CheckUsernameRequest(username=name))
+            except Exception as exc:
+                if type(exc).__name__ != "BotMethodInvalidError":
+                    raise
+                # bots.checkUsername is restricted for bot sessions on the
+                # current layer; channels.checkUsername (bot is admin of
+                # the gate channel) runs the same availability logic.
+                from telethon.tl.functions.channels import (
+                    CheckUsernameRequest as ChannelCheckUsernameRequest,
+                )
+
+                channel = await _mt_client.get_entity(CHANNEL_USERNAME)
+                return await _mt_client(
+                    ChannelCheckUsernameRequest(channel=channel, username=name)
+                )
 
         fut = asyncio.run_coroutine_threadsafe(_check(), _mt_loop)
         result = bool(fut.result(timeout=20))
