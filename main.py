@@ -960,34 +960,46 @@ _mt_cache = {}
 _MT_CACHE_TTL = 3600
 
 
+_mt_last_error = None
+
+
 def _mt_start():
     global _mt_client, _mt_loop
     api_id = os.environ.get("TG_API_ID", "").strip()
     api_hash = os.environ.get("TG_API_HASH", "").strip()
     if not api_id or not api_hash:
         return False
-    try:
-        import asyncio
 
-        from telethon import TelegramClient
-        from telethon.sessions import StringSession
+    def _run():
+        global _mt_client, _mt_loop, _mt_last_error
+        try:
+            import asyncio
 
-        loop = asyncio.new_event_loop()
-        client = TelegramClient(StringSession(), int(api_id), api_hash, loop=loop)
+            from telethon import TelegramClient
+            from telethon.sessions import StringSession
 
-        async def _boot():
-            await client.start(bot_token=BOT_TOKEN)
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            client = TelegramClient(StringSession(), int(api_id), api_hash, loop=loop)
+            loop.run_until_complete(client.start(bot_token=BOT_TOKEN))
+            _mt_client = client
+            _mt_loop = loop
+            print("[mtproto] internal username check active", flush=True)
+            loop.run_forever()
+        except Exception as exc:
+            _mt_last_error = f"{type(exc).__name__}: {exc}"
+            print(f"[mtproto] disabled: {_mt_last_error}", flush=True)
+            _mt_client = None
+            _mt_loop = None
 
-        loop.run_until_complete(_boot())
-        _mt_client = client
-        _mt_loop = loop
-        print("[mtproto] internal username check active", flush=True)
-        return True
-    except Exception as exc:
-        print(f"[mtproto] disabled: {exc}", flush=True)
-        _mt_client = None
-        _mt_loop = None
-        return False
+    threading.Thread(target=_run, daemon=True).start()
+    for _ in range(30):
+        if _mt_client is not None:
+            return True
+        if _mt_last_error:
+            return False
+        time.sleep(1)
+    return _mt_client is not None
 
 
 def mtproto_available(name: str):
@@ -1027,7 +1039,9 @@ def mtproto_available(name: str):
         ):
             result = False
         else:
-            print(f"[mtproto] check failed for @{name}: {exc}", flush=True)
+            global _mt_last_error
+            _mt_last_error = f"{type(exc).__name__}: {exc}"
+            print(f"[mtproto] check failed for @{name}: {_mt_last_error}", flush=True)
             return None
     with _mt_lock:
         _mt_cache[name] = (now, result)
@@ -1903,6 +1917,7 @@ def selftest():
         "fragment_status_qw8_9": status,
         "mtproto_ok": _mt_client is not None,
         "mtproto_ii400": mtproto_available("ii400"),
+        "mtproto_error": _mt_last_error,
         "pool": len(state["pool"]),
         "distinctive_pool": len(state["distinctive_pool"]),
         "rare_pool": len(state["rare_pool"]),
