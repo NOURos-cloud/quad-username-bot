@@ -923,7 +923,10 @@ def telegram_free(name: str) -> bool:
 def verify_claimable(name: str):
     """Strict verification. True = claimable free right now.
     False = definitively not claimable. None = could not verify
-    (transport failure) — such usernames must never be sent."""
+    (transport failure) — such usernames must never be sent.
+    Layers: Fragment FREE + t.me free + (when configured) Telegram's
+    own internal username check via MTProto, which is the only layer
+    that sees Telegram's released-username cooldown."""
     if not claimable_format(name):
         return False
     for _ in range(3):
@@ -934,8 +937,103 @@ def verify_claimable(name: str):
             continue
         if status != "FREE":
             return False
-        return telegram_free(name)
+        if not telegram_free(name):
+            return False
+        mt = mtproto_available(name)
+        if mt is False:
+            return False
+        return True
     return None
+
+
+# ---------------------------------------------------------------------------
+# MTProto internal username check (authoritative setability)
+# Fragment + t.me cannot see Telegram's cooldown on previously-owned
+# usernames; bots.checkBotUsername can. Needs TG_API_ID/TG_API_HASH env
+# (owner-created at my.telegram.org) and runs on the bot's own session.
+# ---------------------------------------------------------------------------
+
+_mt_client = None
+_mt_loop = None
+_mt_lock = threading.Lock()
+_mt_cache = {}
+_MT_CACHE_TTL = 3600
+
+
+def _mt_start():
+    global _mt_client, _mt_loop
+    api_id = os.environ.get("TG_API_ID", "").strip()
+    api_hash = os.environ.get("TG_API_HASH", "").strip()
+    if not api_id or not api_hash:
+        return False
+    try:
+        import asyncio
+
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+
+        loop = asyncio.new_event_loop()
+        client = TelegramClient(StringSession(), int(api_id), api_hash, loop=loop)
+
+        async def _boot():
+            await client.start(bot_token=BOT_TOKEN)
+
+        loop.run_until_complete(_boot())
+        _mt_client = client
+        _mt_loop = loop
+        print("[mtproto] internal username check active", flush=True)
+        return True
+    except Exception as exc:
+        print(f"[mtproto] disabled: {exc}", flush=True)
+        _mt_client = None
+        _mt_loop = None
+        return False
+
+
+def mtproto_available(name: str):
+    """True = Telegram itself says the username can be set.
+    False = occupied/invalid/collectible-purchase only.
+    None = checker unavailable (not configured or transport error)."""
+    if _mt_client is None:
+        return None
+    now = time.time()
+    with _mt_lock:
+        hit = _mt_cache.get(name)
+        if hit and now - hit[0] < _MT_CACHE_TTL:
+            return hit[1]
+    try:
+        import asyncio
+
+        from telethon.errors import (
+            UsernameInvalidError,
+            UsernameOccupiedError,
+            UsernamePurchaseAvailableError,
+        )
+        from telethon.tl.functions.bots import CheckBotUsernameRequest
+        from telethon.tl.types import InputUserSelf
+
+        async def _check():
+            return await _mt_client(
+                CheckBotUsernameRequest(bot=InputUserSelf(), username=name)
+            )
+
+        fut = asyncio.run_coroutine_threadsafe(_check(), _mt_loop)
+        result = bool(fut.result(timeout=20))
+    except Exception as exc:
+        if type(exc).__name__ in (
+            "UsernameOccupiedError",
+            "UsernameInvalidError",
+            "UsernamePurchaseAvailableError",
+        ):
+            result = False
+        else:
+            print(f"[mtproto] check failed for @{name}: {exc}", flush=True)
+            return None
+    with _mt_lock:
+        _mt_cache[name] = (now, result)
+        if len(_mt_cache) > 2000:
+            _mt_cache.clear()
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1803,6 +1901,8 @@ def selftest():
         "ok": fragment_ok,
         "fragment_ok": fragment_ok,
         "fragment_status_qw8_9": status,
+        "mtproto_ok": _mt_client is not None,
+        "mtproto_ii400": mtproto_available("ii400"),
         "pool": len(state["pool"]),
         "distinctive_pool": len(state["distinctive_pool"]),
         "rare_pool": len(state["rare_pool"]),
@@ -1821,6 +1921,7 @@ def _run_flask():
 
 if __name__ == "__main__":
     load_state()
+    _mt_start()
     threading.Thread(target=hunter_loop, daemon=True).start()
     threading.Thread(target=_run_flask, daemon=True).start()
     print("[bot] polling started", flush=True)

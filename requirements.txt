@@ -2,3 +2,4 @@ pyTelegramBotAPI
 requests
 flask
 curl_cffi
+telethon
