@@ -992,7 +992,7 @@ def telegram_free(name: str) -> bool:
         return False
 
 
-def verify_claimable(name: str):
+def verify_claimable(name: str, internal: bool = False):
     """Strict verification. True = claimable free right now.
     False = definitively not claimable. None = could not verify
     (transport failure) — such usernames must never be sent.
@@ -1011,9 +1011,13 @@ def verify_claimable(name: str):
             return False
         if not telegram_free(name):
             return False
-        mt = mtproto_available(name)
-        if mt is False:
-            return False
+        if internal:
+            # Internal (user-session) check is reserved for handout
+            # moments to keep the secondary account's usage minimal
+            # (نور, 2026-12-03: the second account matters too).
+            mt = mtproto_available(name)
+            if mt is False:
+                return False
         return True
     return None
 
@@ -1380,7 +1384,7 @@ def take_from(pool_key: str):
         if bar is not None and not bar(entry["name"]):
             print(f"[handout] dropped weak @{entry['name']} from {pool_key}", flush=True)
             continue
-        verdict = verify_claimable(entry["name"])
+        verdict = verify_claimable(entry["name"], internal=True)
         if verdict is True:
             with _state_lock:
                 state["handed"].append(entry["name"])
