@@ -386,10 +386,58 @@ def is_similar2(name: str) -> bool:
     return False
 
 
+_GLYPH_US_LETTERS = "hiltonqaesgbz"
+
+
+def is_glyph_underscore(name: str) -> bool:
+    """Owner's N_H_0 style (2026-12-03): five chars of glyph-lookalike
+    letters and a twin digit separated by underscores — N_H_0, H_T_0,
+    T_L1. The underscores frame the glyphs; the digit echoes a letter."""
+    if len(name) != 5 or "_" not in name:
+        return False
+    core = name.replace("_", "")
+    if not (3 <= len(core) <= 4):
+        return False
+    letters = [c for c in core if c.isalpha()]
+    digits = [c for c in core if c.isdigit()]
+    if not letters or not digits:
+        return False
+    if any(c not in _GLYPH_US_LETTERS for c in letters):
+        return False
+    twins = {_GLYPH_TWINS.get(c) for c in letters}
+    if any(d in twins for d in digits):
+        return True
+    # Vertical-glyph letters (h/i/l/t/o/n) pair with 0/1 visually.
+    return all(c in "hilton" for c in letters) and all(
+        d in "01" for d in digits
+    )
+
+
+def generate_glyph_underscore() -> str:
+    """N_H_0-style distinctive names: glyph letters + twin digit,
+    framed by underscores."""
+    for _ in range(50):
+        a = random.choices(_GLYPH_US_LETTERS, weights=[3, 3, 3, 3, 2, 3, 1, 1, 1, 1, 1, 1, 1])[0]
+        b = random.choices(_GLYPH_US_LETTERS, weights=[3, 3, 3, 3, 2, 3, 1, 1, 1, 1, 1, 1, 1])[0]
+        d = _GLYPH_TWINS.get(a) or _GLYPH_TWINS.get(b) or random.choice("01")
+        patterns = [
+            f"{a}_{b}_{d}",
+            f"{a}_{b}{d}",
+            f"{a}{b}_{d}",
+            f"{a}_{d}_{b}",
+            f"{a}_{d}{b}",
+        ]
+        name = random.choices(patterns, weights=[3, 2, 2, 1, 1])[0]
+        if is_glyph_underscore(name) and claimable_format(name):
+            return name
+    return "n_h_0"
+
+
 def is_distinctive_tier(name: str) -> bool:
     """The distinctive pool's bar: the similar-with-at-most-two-
-    differences style, or the exact Hl0HI style."""
-    return is_similar2(name) or is_hl0hi_style(name)
+    differences style, the exact Hl0HI style, or the owner's
+    N_H_0 glyph-underscore style."""
+    return is_similar2(name) or is_hl0hi_style(name) or is_glyph_underscore(name)
 
 
 def generate_similar2() -> str:
@@ -440,10 +488,12 @@ def generate_distinctive() -> str:
     # passes the distinctive tier bar.
     for _ in range(30):
         kind = random.choices(
-            ["similar2", "hl0hi", "til1", "lookalike", "quad_letters", "quad_both"],
-            weights=[5, 4, 4, 2, 1, 1],
+            ["similar2", "hl0hi", "til1", "glyph_us", "lookalike", "quad_letters", "quad_both"],
+            weights=[5, 4, 4, 4, 2, 1, 1],
         )[0]
-        if kind == "similar2":
+        if kind == "glyph_us":
+            name = generate_glyph_underscore()
+        elif kind == "similar2":
             name = generate_similar2()
         elif kind == "hl0hi":
             name = generate_hl0hi()
