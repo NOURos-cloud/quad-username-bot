@@ -760,6 +760,63 @@ def generate_rare() -> str:
     return generate_rare_pairs()
 
 
+# Owner's "certain" rule (2026-12-03): the bot sends distinctive
+# usernames only, and only ones that are near-certainly settable.
+# Telegram cooldown-blocks previously-owned names invisibly, so a
+# name is "certain" when it is distinctive AND carries entropy that
+# makes prior ownership implausible: a letter outside the attractive
+# glyph set (the letters name-hunters chase), or an SY_T4-style
+# underscore pattern. ii400/h_t_0 (all-glyph) failed live; vv33j-style
+# names pass.
+_GLYPH_LETTERS = set("hiltonqaesgbz")
+_SYT4_RE = re.compile(
+    r"^([a-z]{2}[0-9]_[0-9]|[a-z]{2}_[0-9]{2}|[a-z]_[a-z][0-9]{2}|[a-z]{2}[0-9]{2}_[a-z]|[a-z]_[a-z]{2}[0-9])$"
+)
+
+
+def is_certain(name: str) -> bool:
+    if not (
+        is_distinctive_tier(name) or is_rare_pairs(name) or _SYT4_RE.match(name)
+    ):
+        return False
+    letters = [c for c in name if c.isalpha()]
+    if any(c not in _GLYPH_LETTERS for c in letters):
+        return True
+    return bool(_SYT4_RE.match(name))
+
+
+def generate_certain() -> str:
+    """Distinctive names built to be near-certainly never owned."""
+    roll = random.random()
+    if roll < 0.45:
+        # rare pairs anchored on non-glyph letters
+        for _ in range(30):
+            name = generate_rare_pairs()
+            if is_certain(name):
+                return name
+        return generate_rare_pairs()
+    if roll < 0.8:
+        # SY_T4-style: two random letters + digit/underscore pattern
+        letters = "abcdefghijklmnopqrstuvwxyz"
+        a, b = random.choice(letters), random.choice(letters)
+        d1, d2 = random.choice("0123456789"), random.choice("0123456789")
+        pattern = random.choice(
+            [
+                f"{a}{b}{d1}_{d2}",
+                f"{a}{b}_{d1}{d2}",
+                f"{a}_{b}{d1}{d2}",
+                f"{a}_{b}{b}{d1}",
+                f"{a}{a}{d1}_{d2}",
+            ]
+        )
+        return pattern
+    for _ in range(30):
+        name = generate_glyph_underscore()
+        if is_certain(name):
+            return name
+    return generate_glyph_underscore()
+
+
 def classify(name: str):
     """Which pool a verified-free username belongs to. Owner's length
     rule: 5 chars is the premium standard; a 6-char name counts as rare
@@ -1226,11 +1283,11 @@ def hunter_loop():
                 time.sleep(5)
                 continue
             if len(state["distinctive_pool"]) < DISTINCTIVE_TARGET:
-                name = generate_distinctive()
+                name = generate_certain()
             elif len(state["rare_pool"]) < RARE_TARGET:
                 name = generate_rare()
             elif len(state["pool"]) < POOL_TARGET:
-                name = generate_quad()
+                name = generate_certain()
             else:
                 time.sleep(5)
                 continue
@@ -1253,9 +1310,9 @@ def take_from(pool_key: str):
     Unverifiable entries stay in the pool; dead entries are dropped.
     Entries failing the tier's distinctiveness bar are dropped too."""
     bars = {
-        "distinctive_pool": is_distinctive_tier,
-        "rare_pool": is_rare_worthy,
-        "pool": lambda n: ("_" in n or len(n) >= 6) and not is_distinctive_tier(n),
+        "distinctive_pool": is_certain,
+        "rare_pool": lambda n: is_rare_worthy(n) and is_certain(n),
+        "pool": is_certain,
     }
     bar = bars.get(pool_key)
     tried = 0
@@ -1297,6 +1354,8 @@ def hunt_now(generator, deadline_seconds=45):
     deadline = time.time() + deadline_seconds
     while time.time() < deadline:
         name = generator()
+        if not is_certain(name):
+            continue  # certain-only bot: never spend checks on the rest
         with _state_lock:
             if name in state["seen"] or name in state["handed"] or _in_any_pool(name):
                 continue
@@ -1322,9 +1381,9 @@ WELCOME = (
     "أهلاً بيك في صياد اليوزرات 🎯\n\n"
     "البوت ده بيصطاد يوزرات تليجرام فاضية وبيتأكد إنها فاضية فعلاً "
     "قبل ما يديهالك — مش بيبعت أي يوزر غير متاح.\n\n"
-    "🎯 يوزر عادي: واحد كل يوم\n"
-    "💎 يوزر مميز (حروف متشابهة ورقم شبه حرفها، اختلاف في حرفين بالكتير): واحد كل أسبوع\n"
+    "💎 يوزر مميز (حروف متشابهة/متكررة ورقم شبه حرفها): واحد كل يوم\n"
     "🔥 يوزر نادر (5 حروف: زوجين متشابهين وحرف واحد مختلف — زي ii440): واحد كل أسبوع\n\n"
+    "كل اليوزرات مميزة ومختارة عشان تتركّب فعلاً.\n"
     "واليوزر اللي بيطلع من البوت مش بيطلع تاني أبداً.\n"
     "اختار من تحت 👇"
 )
@@ -1341,8 +1400,7 @@ HOW_TO = (
 
 def main_keyboard():
     kb = InlineKeyboardMarkup(row_width=2)
-    kb.add(InlineKeyboardButton("🎯 هات يوزر عادي", callback_data="find"))
-    kb.add(InlineKeyboardButton("💎 هات يوزر مميز", callback_data="distinctive"))
+    kb.add(InlineKeyboardButton("💎 هات يوزر مميز", callback_data="find"))
     kb.add(InlineKeyboardButton("🔥 هات يوزر نادر", callback_data="rare"))
     kb.add(InlineKeyboardButton("🔍 افحص يوزر", callback_data="check"))
     kb.add(InlineKeyboardButton("ℹ️ إزاي أركّبه؟", callback_data="how"))
@@ -1366,18 +1424,22 @@ def result_keyboard(tier_key=None):
 
 
 TIERS = {
+    # Owner's rule (2026-12-03): the bot sends distinctive usernames
+    # only, drawn from the "certain" generation (see is_certain).
+    # The daily slot is now the distinctive slot; the old weekly
+    # distinctive tier is retired (key kept for state compatibility).
     "daily": {
         "pool": "pool",
-        "generator": generate_quad,
+        "generator": generate_certain,
         "limit": DAILY_LIMIT,
-        "label": "عادي",
-        "emoji": "🎯",
+        "label": "مميز",
+        "emoji": "💎",
         "period": "اليوم",
         "next": "بكرة",
     },
     "weekly": {
         "pool": "distinctive_pool",
-        "generator": generate_distinctive,
+        "generator": generate_certain,
         "limit": WEEKLY_LIMIT,
         "label": "مميز",
         "emoji": "💎",
