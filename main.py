@@ -604,9 +604,31 @@ def is_rare_pairs(name: str) -> bool:
     return False
 
 
+def _pick_pair(group):
+    """One similar pair from a glyph group, biased to digit-involving
+    mixes (letter+digit twin or digit pair): names built from digits
+    and underscores were rarely owned before, so Telegram's
+    released-username cooldown almost never blocks them."""
+    chars = sorted(group)
+    letters = [c for c in chars if c.isalpha()]
+    digits = [c for c in chars if c.isdigit()]
+    r = random.random()
+    if digits and letters and r < 0.55:
+        pair = [random.choice(letters), random.choice(digits)]
+        random.shuffle(pair)
+        return pair
+    if digits and r < 0.75:
+        d = random.choice(digits)
+        return [d, d]
+    c = random.choice(chars)
+    return [c, c] if random.random() < 0.6 else [c, random.choice(chars)]
+
+
 def generate_rare_pairs() -> str:
     """Rare names in the owner's pattern: pair + pair + one different
-    char (ii440 style). Pairs are identical or glyph-twin mixes."""
+    char (ii440 style), generated setability-safe: digit-involving
+    pairs and a frequent underscore single, so Telegram's cooldown
+    on previously-owned names almost never applies."""
     for _ in range(60):
         g1 = random.choice(_PAIR_GROUPS)
         if random.random() < 0.3:
@@ -615,11 +637,9 @@ def generate_rare_pairs() -> str:
             g2 = random.choice([g for g in _PAIR_GROUPS if g is not g1])
         others = [g for g in _PAIR_GROUPS if g is not g1 and g is not g2]
         g3 = random.choice(others)
-        a1 = random.choice(sorted(g1))
-        a2 = a1 if random.random() < 0.6 else random.choice(sorted(g1))
-        b1 = random.choice(sorted(g2))
-        b2 = b1 if random.random() < 0.6 else random.choice(sorted(g2))
-        if random.random() < 0.4:
+        a1, a2 = _pick_pair(g1)
+        b1, b2 = _pick_pair(g2)
+        if random.random() < 0.5:
             z = "_"
         else:
             z = random.choice(sorted(g3))
@@ -697,14 +717,15 @@ def classify(name: str):
     A plain 5-char no-separator name with no distinctiveness belongs
     nowhere (None) — every tier must show repetition/similarity.
     The rare pattern (two similar pairs + one different character)
-    files as rare even though it is also distinctive."""
+    files as rare even though it is also distinctive. Owner's cap
+    (2026-12-03): distinctive/rare names never exceed 5 chars."""
+    if len(name) >= 6:
+        return "pool"
     if is_rare_pairs(name):
         return "rare_pool"
     if is_distinctive_tier(name):
         return "distinctive_pool"
     if "_" in name:
-        return "pool"
-    if len(name) >= 6:
         return "pool"
     if is_rare_worthy(name):
         return "rare_pool"
@@ -1129,7 +1150,7 @@ WELCOME = (
     "قبل ما يديهالك — مش بيبعت أي يوزر غير متاح.\n\n"
     "🎯 يوزر عادي: واحد كل يوم\n"
     "💎 يوزر مميز (حروف متشابهة ورقم شبه حرفها، اختلاف في حرفين بالكتير): واحد كل أسبوع\n"
-    "🔥 يوزر نادر (5 حروف: زوجين متشابهين وحرف واحد مختلف — زي ii440): واحد كل شهر\n\n"
+    "🔥 يوزر نادر (5 حروف: زوجين متشابهين وحرف واحد مختلف — زي ii440): واحد كل أسبوع\n\n"
     "واليوزر اللي بيطلع من البوت مش بيطلع تاني أبداً.\n"
     "اختار من تحت 👇"
 )
@@ -1192,11 +1213,14 @@ TIERS = {
     "monthly": {
         "pool": "rare_pool",
         "generator": generate_rare,
-        "limit": MONTHLY_LIMIT,
+        # Owner's rule (2026-12-03): rare every 7 days, not 30 — nobody
+        # should wait a month because one name was blocked. The key
+        # stays "monthly" so existing user records keep working.
+        "limit": WEEKLY_LIMIT,
         "label": "نادر",
         "emoji": "🔥",
-        "period": "الشهر",
-        "next": "الشهر الجاي",
+        "period": "الأسبوع",
+        "next": "الأسبوع الجاي",
     },
 }
 
