@@ -61,6 +61,8 @@ CHANNEL_USERNAME = os.environ.get("CHANNEL_USERNAME", "oh0on")
 _GATE_CACHE_TTL = 120  # seconds
 _gate_cache = {}  # user_id -> (allowed, checked_at)
 _gate_broken = False  # True when membership cannot be checked (bot not channel admin yet)
+_gate_pending = {}  # user_id -> ts of last gate message from THIS bot
+_GATE_PENDING_TTL = 24 * 3600
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 
 POOL_TARGET = 20
@@ -1290,7 +1292,11 @@ def _gate_keyboard():
     return kb
 
 
-def _send_gate(chat_id):
+def _send_gate(chat_id, user_id=None):
+    if user_id is not None:
+        # Remember this bot gated the user, so only THIS bot sends the
+        # instant-unlock welcome when they join the channel.
+        _gate_pending[user_id] = time.time()
     bot.send_message(
         chat_id,
         "اعذراً عزيزي ⚠️\n"
@@ -1306,7 +1312,7 @@ def _gate_blocks(message):
     user = getattr(message, "from_user", None)
     if _gate_allowed(user.id if user else None):
         return False
-    _send_gate(message.chat.id)
+    _send_gate(message.chat.id, user.id if user else None)
     return True
 
 
@@ -1315,7 +1321,7 @@ def _gate_blocks_call(call):
     if _gate_allowed(call.from_user.id):
         return False
     bot.answer_callback_query(call.id)
-    _send_gate(call.message.chat.id)
+    _send_gate(call.message.chat.id, call.from_user.id)
     return True
 
 
@@ -1323,6 +1329,7 @@ def _gate_blocks_call(call):
 def _on_gate_verify(call):
     _gate_cache.pop(call.from_user.id, None)
     if _gate_allowed(call.from_user.id):
+        _gate_pending.pop(call.from_user.id, None)
         bot.answer_callback_query(call.id, "تم التفعيل ✅")
         bot.send_message(call.message.chat.id, WELCOME, reply_markup=main_keyboard())
     else:
@@ -1343,11 +1350,15 @@ def _on_chat_member(update):
         status = update.new_chat_member.status
         _gate_cache.pop(user_id, None)
         if status in ("member", "administrator", "creator"):
-            bot.send_message(
-                user_id,
-                "أهلاً بيك! اشتراكك في القناة اتفعّل ✅\n\n" + WELCOME,
-                reply_markup=main_keyboard(),
-            )
+            # Welcome only users THIS bot gated (both bots watch the same
+            # channel; without this, joining would trigger both welcomes).
+            pending_at = _gate_pending.pop(user_id, None)
+            if pending_at is not None and time.time() - pending_at < _GATE_PENDING_TTL:
+                bot.send_message(
+                    user_id,
+                    "أهلاً بيك! اشتراكك في القناة اتفعّل ✅\n\n" + WELCOME,
+                    reply_markup=main_keyboard(),
+                )
     except Exception:
         pass
 
