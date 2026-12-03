@@ -779,10 +779,11 @@ def is_certain(name: str) -> bool:
         is_distinctive_tier(name) or is_rare_pairs(name) or _SYT4_RE.match(name)
     ):
         return False
+    # Entropy is mandatory (2026-12-03 live lesson: zz9_9 — SY_T4
+    # pattern but all-glyph symmetric letters — was cooldown-blocked).
+    # The underscore pattern alone is not entropy.
     letters = [c for c in name if c.isalpha()]
-    if any(c not in _GLYPH_LETTERS for c in letters):
-        return True
-    return bool(_SYT4_RE.match(name))
+    return any(c not in _GLYPH_LETTERS for c in letters)
 
 
 def generate_certain() -> str:
