@@ -1060,8 +1060,17 @@ def main_keyboard():
     return kb
 
 
-def result_keyboard():
+def result_keyboard(tier_key=None):
     kb = InlineKeyboardMarkup(row_width=2)
+    if tier_key:
+        # Telegram sometimes blocks a verified-free username at set time
+        # (released-username cooldown, invisible to Fragment/t.me checks).
+        # This button swaps it for a fresh one without burning the slot.
+        kb.add(
+            InlineKeyboardButton(
+                "🔁 ماتقبلش؟ هات غيره", callback_data=f"replace:{tier_key}"
+            )
+        )
     kb.add(InlineKeyboardButton("ℹ️ إزاي أركّبه؟", callback_data="how"))
     kb.add(InlineKeyboardButton("🔍 افحص يوزر", callback_data="check"))
     return kb
@@ -1119,7 +1128,7 @@ def do_tier(chat_id, user_id, tier_key):
             f"{tier['emoji']} يوزرك الـ{tier['label']} بتاع {tier['period']}:\n\n"
             f"@{record['name']}\n\n"
             f"تقدر تاخد واحد جديد بعد حوالي {left}.",
-            reply_markup=result_keyboard(),
+            reply_markup=result_keyboard(tier_key),
         )
         return
     progress = bot.send_message(chat_id, f"بصطادلك يوزر {tier['label']} فاضي... {tier['emoji']}")
@@ -1153,9 +1162,9 @@ def do_tier(chat_id, user_id, tier_key):
             f"ده يوزرك لـ{tier['period']}، والجديد {tier['next']}."
         )
         try:
-            bot.edit_message_text(text, chat_id, progress.message_id, reply_markup=result_keyboard())
+            bot.edit_message_text(text, chat_id, progress.message_id, reply_markup=result_keyboard(tier_key))
         except Exception:
-            bot.send_message(chat_id, text, reply_markup=result_keyboard())
+            bot.send_message(chat_id, text, reply_markup=result_keyboard(tier_key))
     else:
         # No verified username right now: the slot is NOT consumed.
         text = (
@@ -1392,6 +1401,77 @@ def cb_rare(call):
         return
     bot.answer_callback_query(call.id)
     do_tier(call.message.chat.id, call.from_user.id, "monthly")
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("replace:"))
+def cb_replace(call):
+    # The handed username was blocked by Telegram at set time (released-
+    # username cooldown). Swap it for a fresh verified one; the slot moves
+    # to the replacement and the bad name is never offered again.
+    if _gate_blocks_call(call):
+        return
+    tier_key = call.data.split(":", 1)[1]
+    if tier_key not in TIERS:
+        bot.answer_callback_query(call.id)
+        return
+    tier = TIERS[tier_key]
+    user_id = call.from_user.id
+    chat_id = call.message.chat.id
+    with _state_lock:
+        record = state["users"].get(str(user_id), {}).get(tier_key)
+    if not record:
+        bot.answer_callback_query(call.id, "مفيش يوزر مستلم أبدّله.", show_alert=True)
+        return
+    bot.answer_callback_query(call.id)
+    old_name = record["name"]
+    with _state_lock:
+        seen_add(old_name)  # never hunt/file this name again
+        for key in ("pool", "distinctive_pool", "rare_pool"):
+            state[key] = [p for p in state[key] if p["name"] != old_name]
+        save_state()
+    progress = bot.send_message(chat_id, f"ببدّل @{old_name} بواحد جديد... {tier['emoji']}")
+    name = take_from(tier["pool"])
+    rounds = 0
+    while not name and rounds < 3:
+        rounds += 1
+        found, key = hunt_now(tier["generator"])
+        if found and key == tier["pool"]:
+            with _state_lock:
+                state["handed"].append(found)
+                state["stats"]["handed"] += 1
+                save_state()
+            name = found
+        elif found:
+            _file_found(found)
+            name = take_from(tier["pool"])
+        else:
+            break
+    if name:
+        with _state_lock:
+            state["users"].setdefault(str(user_id), {})[tier_key] = {
+                "at": time.time(),
+                "name": name,
+            }
+            save_state()
+        text = (
+            f"{tier['emoji']} يوزرك الـ{tier['label']} الجديد:\n\n@{name}\n\n"
+            f"t.me/{name}\n\n"
+            "اتأكدت إنه فاضي فعلاً قبل ما أبعتهولك. ركّبه بسرعة قبل ما حد ياخده!\n"
+            f"ده يوزرك لـ{tier['period']}، والجديد {tier['next']}."
+        )
+        try:
+            bot.edit_message_text(text, chat_id, progress.message_id, reply_markup=result_keyboard(tier_key))
+        except Exception:
+            bot.send_message(chat_id, text, reply_markup=result_keyboard(tier_key))
+    else:
+        text = (
+            "الصياد ملقاش بديل فاضي متأكد منه دلوقتي. "
+            "حصتك لسه محفوظة — دوس «ماتقبلش؟ هات غيره» كمان شوية."
+        )
+        try:
+            bot.edit_message_text(text, chat_id, progress.message_id, reply_markup=result_keyboard(tier_key))
+        except Exception:
+            bot.send_message(chat_id, text, reply_markup=result_keyboard(tier_key))
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "how")
