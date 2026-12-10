@@ -1467,8 +1467,9 @@ WELCOME = (
     "أهلاً بيك في صياد اليوزرات 🎯\n\n"
     "البوت ده بيصطاد يوزرات تليجرام فاضية وبيتأكد إنها فاضية فعلاً "
     "قبل ما يديهالك — مش بيبعت أي يوزر غير متاح.\n\n"
-    "💎 يوزر مميز (حروف متشابهة/متكررة ورقم شبه حرفها): واحد كل يوم\n"
-    "🔥 يوزر نادر (5 حروف: زوجين متشابهين وحرف واحد مختلف — زي ii440): واحد كل أسبوع\n\n"
+    "💎 يوزر مميز (حروف متشابهة/متكررة ورقم شبه حرفها)\n"
+    "🔥 يوزر نادر (5 حروف: زوجين متشابهين وحرف واحد مختلف — زي ii440)\n\n"
+    "خد أي يوزر في أي وقت — لحد 10 يوزرات في اليوم.\n"
     "كل اليوزرات مميزة ومختارة عشان تتركّب فعلاً.\n"
     "واليوزر اللي بيطلع من البوت مش بيطلع تاني أبداً.\n"
     "اختار من تحت 👇"
@@ -1555,19 +1556,41 @@ def _remaining_text(seconds_left: float) -> str:
     return f"{hours + 1} ساعة"
 
 
+def _day_key():
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() + 7200))
+
+
+def _daily_count(user_id):
+    with _state_lock:
+        rec = state["users"].get(str(user_id), {}).get("day_count") or {}
+    return rec.get("n", 0) if rec.get("day") == _day_key() else 0
+
+
+def _daily_bump(user_id):
+    with _state_lock:
+        u = state["users"].setdefault(str(user_id), {})
+        rec = u.get("day_count") or {}
+        n = rec.get("n", 0) if rec.get("day") == _day_key() else 0
+        u["day_count"] = {"day": _day_key(), "n": n + 1}
+        save_state()
+        return n + 1
+
+
+DAILY_HANDOUT_CAP = 10
+
+
 def do_tier(chat_id, user_id, tier_key):
     tier = TIERS[tier_key]
     now = time.time()
     is_admin = user_id == ADMIN_CHAT_ID
-    with _state_lock:
-        record = state["users"].get(str(user_id), {}).get(tier_key)
-    if record and not is_admin and now - record["at"] < tier["limit"]:
-        left = _remaining_text(tier["limit"] - (now - record["at"]))
+    # Owner's rule (2026-12-10): any username, any time — no
+    # per-tier waiting periods. The only limit is 10 handouts
+    # per user per day (admin exempt).
+    if not is_admin and _daily_count(user_id) >= DAILY_HANDOUT_CAP:
         bot.send_message(
             chat_id,
-            f"{tier['emoji']} يوزرك الـ{tier['label']} بتاع {tier['period']}:\n\n"
-            f"@{record['name']}\n\n"
-            f"تقدر تاخد واحد جديد بعد حوالي {left}.",
+            f"وصلت لحدك اليومي ({DAILY_HANDOUT_CAP} يوزرات) ✅\n"
+            "تقدر تاخد يوزرات جديدة بكرة.",
             reply_markup=result_keyboard(tier_key),
         )
         return
@@ -1595,11 +1618,13 @@ def do_tier(chat_id, user_id, tier_key):
                 "name": name,
             }
             save_state()
+        _used = _daily_bump(user_id) if not is_admin else 0
         text = (
             f"{tier['emoji']} يوزرك الـ{tier['label']}:\n\n@{name}\n\n"
             f"t.me/{name}\n\n"
             "اتأكدت إنه فاضي فعلاً قبل ما أبعتهولك. ركّبه بسرعة قبل ما حد ياخده!\n"
-            f"ده يوزرك لـ{tier['period']}، والجديد {tier['next']}."
+            + (f"ده اليوزر رقم {_used} من {DAILY_HANDOUT_CAP} النهارده — "
+               "تقدر تاخد غيره في أي وقت." if not is_admin else "")
         )
         try:
             bot.edit_message_text(text, chat_id, progress.message_id, reply_markup=result_keyboard(tier_key))
@@ -1658,12 +1683,12 @@ def do_check(chat_id, raw_name):
             if tier == "rare_pool":
                 text = (
                     f"@{name} من فئة النادرة (متشابه في كل حروفه إلا حرف واحد). "
-                    "النادرة بتتوزع من زرار 🔥 مرة كل شهر، فمش هقدر أأكدلك حالته من الفحص."
+                    "النادرة بتتوزع من زرار 🔥، فمش هقدر أأكدلك حالته من الفحص."
                 )
             else:
                 text = (
                     f"@{name} من فئة المميزة (حروف متشابهة ورقم شبه حرفها). "
-                    "المميزة بتتوزع من زرار 💎 مرة كل أسبوع، فمش هقدر أأكدلك حالته من الفحص."
+                    "المميزة بتتوزع من زرار 💎، فمش هقدر أأكدلك حالته من الفحص."
                 )
         else:
             with _state_lock:
@@ -1876,8 +1901,8 @@ def cb_replace(call):
         if record.get("replaces", 0) >= MAX_REPLACES:
             bot.answer_callback_query(
                 call.id,
-                f"استخدمت التبديل {MAX_REPLACES} مرات في الحصة دي. "
-                f"يوزرك الحالي @{old_name}، والجديد {tier['next']}.",
+                f"استخدمت التبديل {MAX_REPLACES} مرات لليوزر ده. "
+                f"يوزرك الحالي @{old_name} — أو خد يوزر جديد من القايمة.",
                 show_alert=True,
             )
             return
@@ -2088,6 +2113,37 @@ def selftest():
         "channel_status": channel_status,
         "gate_broken": _gate_broken,
     }, 200
+
+
+@app.get("/wa-probe")
+def wa_probe():
+    # Temporary egress probe for the download bot's WitAnime
+    # feature (2026-12-06): does this host's egress pass the
+    # witanime.site sources endpoint? Read-only, no tokens out.
+    import re as _re
+    out = {}
+    try:
+        from curl_cffi import requests as _crq
+        s = _crq.Session(impersonate="chrome")
+        ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0.0.0 Safari/537.36")
+        w = "https://witanime.site/watch/black-clover-2nd-season/1"
+        r = s.get(w, headers={"User-Agent": ua,
+                              "Referer": "https://witanime.site/"},
+                  timeout=25)
+        out["watch"] = r.status_code
+        m = _re.search(r'name="csrf-token" content="([^"]+)"',
+                       r.text or "")
+        r2 = s.post(f"{w}/sources", headers={
+            "Accept": "application/json",
+            "X-CSRF-TOKEN": m.group(1) if m else "",
+            "Referer": w}, timeout=25)
+        out["sources"] = r2.status_code
+        out["sources_head"] = (r2.text or "")[:120]
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"[:160]
+    return out, 200
 
 
 def _run_flask():
